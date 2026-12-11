@@ -1,0 +1,26 @@
+[package]
+name = "rustysec-tui"
+version.workspace = true
+edition.workspace = true
+# ratatui 0.30.2 declares MSRV 1.88 (docs.rs, verified 2026-12-10);
+# the rest of the workspace stays at 1.85.
+rust-version = "1.88"
+license.workspace = true
+authors.workspace = true
+description = "RustySec terminal UI (Phase 9): presentation/input state over the same core APIs as the CLI"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+rustysec-storage = { path = "../rustysec-storage" }
+rustysec-tools = { path = "../rustysec-tools" }
+rustysec-report = { path = "../rustysec-report" }
+# Phase 9 new direct deps (D9-4): ratatui widgets/layout/TestBackend +
+# crossterm backend/input. No other new external crates; tokio is the
+# existing workspace runtime (signals + event-stream polling).
+ratatui.workspace = true
+crossterm.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

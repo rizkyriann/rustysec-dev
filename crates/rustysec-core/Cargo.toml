@@ -1,0 +1,12 @@
+[package]
+name = "rustysec-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared types, config model, IDs, redaction for RustySec"
+
+[dependencies]
+serde.workspace = true
+time.workspace = true

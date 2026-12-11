@@ -1,0 +1,11 @@
+{"SchemaVersion":2,"ArtifactName":"fixture-app","ArtifactType":"filesystem","Metadata":{"OS":{"Family":"debian","Name":"12"}},"Results":[
+{"Target":"package-lock.json","Class":"lang-pkgs","Type":"npm","Vulnerabilities":[
+{"VulnerabilityID":"CVE-2021-44228","PkgName":"log4j-core","InstalledVersion":"2.14.1","FixedVersion":"2.17.1","Severity":"CRITICAL","Title":"Apache Log4j2 Remote Code Execution","PrimaryURL":"https://avd.aquasec.com/nvd/cve-2021-44228","References":["https://example.invalid/ref"]},
+{"VulnerabilityID":"CVE-2021-44228","PkgName":"log4j-core","InstalledVersion":"2.14.1","FixedVersion":"2.17.1","Severity":"CRITICAL","Title":"duplicate row"}]},
+{"Target":"Dockerfile","Class":"config","Type":"dockerfile","Misconfigurations":[
+{"Type":"Dockerfile Security Check","ID":"AVD-DS-0002","Title":"Image user should not be root","Severity":"HIGH","Message":"Specify at least 1 USER command","Resolution":"Add USER","PrimaryURL":"https://avd.aquasec.com/misconfig/avd-ds-0002","Status":"FAIL","CauseMetadata":{"Resource":"Dockerfile","StartLine":1,"EndLine":3,"Code":{"Lines":[{"Number":1,"Content":"FROM debian # synthetic-secret-value-0000"}]}}}]},
+{"Target":"config.txt","Class":"secret","Secrets":[
+{"RuleID":"generic-api-key","Category":"general","Severity":"HIGH","Title":"Generic API Key","StartLine":2,"EndLine":2,"Match":"api_key = synthetic-secret-value-0000","Code":{"Lines":[{"Number":2,"Content":"api_key = synthetic-secret-value-0000"}]}}]},
+{"Target":"go.mod","Class":"license","Licenses":[
+{"Severity":"LOW","Category":"notice","PkgName":"example-lib","Name":"MIT","Link":"https://example.invalid/license"}]}
+]}

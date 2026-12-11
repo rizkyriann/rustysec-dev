@@ -1,0 +1,9 @@
+/target
+.rustysec/
+*.db
+*.db.bak-*
+*.db-journal
+*.db-wal
+*.db-shm
+/config.toml
+.env

@@ -1,0 +1,24 @@
+[package]
+name = "rustysec-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Bounded agent loop, classification, working memory and context assembly for RustySec"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+rustysec-providers = { path = "../rustysec-providers" }
+rustysec-tools = { path = "../rustysec-tools" }
+rustysec-skills = { path = "../rustysec-skills" }
+rustysec-context = { path = "../rustysec-context" }
+rustysec-token = { path = "../rustysec-token" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync"] }

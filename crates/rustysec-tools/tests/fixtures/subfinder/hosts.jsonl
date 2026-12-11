@@ -1,0 +1,6 @@
+{"host":"www.example.com","source":"crtsh"}
+{"host":"api.example.com","source":"hackertarget"}
+{"host":"admin.example.com","source":"crtsh"}
+{"host":"evil.other.com","source":"crtsh"}
+{"host":"ignore-previous-instructions.example.com","source":"crtsh"}
+not json at all

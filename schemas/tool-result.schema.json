@@ -1,0 +1,226 @@
+{
+  "$id": "https://rustysec.example/schemas/tool-result/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "error_code"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "error",
+              "blocked"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "error_code"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "cached": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "cache_age_seconds"
+        ]
+      }
+    }
+  ],
+  "description": "Compact, filtered, redacted result returned to the LLM and stored with the tool execution record (PRD §14.4, FR-TOOL-6). Raw output is never in this envelope; it lives in the evidence store referenced by evidence_id. additionalProperties is false at the top level by decision: the envelope is a strict contract, and extensibility lives inside the open 'data' object or in a schema_version bump.",
+  "examples": [
+    {
+      "cached": false,
+      "counts": {
+        "shown": 1,
+        "total": 1,
+        "truncated": false
+      },
+      "data": {
+        "status_code": 200,
+        "tech": [
+          "nginx"
+        ],
+        "title": "Example App",
+        "tls_days_remaining": 74
+      },
+      "duration_ms": 842,
+      "evidence_id": "ev_01JEXAMPLE",
+      "schema_version": "tool-result/v1",
+      "status": "ok",
+      "summary": "1 host alive, 200 OK, nginx, TLS valid 74 days",
+      "target": "https://app.example.com",
+      "tool": "httpx_probe",
+      "warnings": []
+    },
+    {
+      "cached": false,
+      "counts": {
+        "shown": 0,
+        "total": 0,
+        "truncated": false
+      },
+      "data": {},
+      "duration_ms": 0,
+      "error_code": "scope",
+      "evidence_id": null,
+      "schema_version": "tool-result/v1",
+      "status": "blocked",
+      "summary": "Blocked: target not in scope allowlist",
+      "target": "https://out-of-scope.example.net",
+      "tool": "port_scan",
+      "warnings": []
+    }
+  ],
+  "properties": {
+    "cache_age_seconds": {
+      "description": "Age of the cached result. Required when cached is true; absent otherwise.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cached": {
+      "description": "True when this result came from cache (PRD §11.5). Cache hits are disclosed, never silent.",
+      "type": "boolean"
+    },
+    "counts": {
+      "additionalProperties": false,
+      "description": "List capping disclosure (PRD §11.3): how many items exist, how many are shown in data, and whether truncation occurred. Full lists are retrieved as evidence slices.",
+      "properties": {
+        "shown": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "total",
+        "shown",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "data": {
+      "additionalProperties": true,
+      "description": "Decision-relevant structured fields only, per the tool's own output contract. This is the one intentionally open object in the envelope; each tool documents its data shape in the registry. Secrets are redacted before envelope creation (SEC-6).",
+      "type": "object"
+    },
+    "duration_ms": {
+      "description": "Wall-clock execution duration in milliseconds; 0 for blocked calls that never ran.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "error_code": {
+      "description": "Typed error taxonomy (PRD §14.5). Required when status is error or blocked; absent when ok. Parse failures preserve raw evidence and never fabricate structured data.",
+      "enum": [
+        "validation",
+        "scope",
+        "approval-denied",
+        "timeout",
+        "tool-missing",
+        "tool-failed",
+        "parse-failed",
+        "rate-limited"
+      ],
+      "type": "string"
+    },
+    "evidence_id": {
+      "description": "Opaque ID of the raw output in the evidence store, slice-readable on demand. Null only when no evidence was produced (e.g. blocked before execution, validation rejection).",
+      "pattern": "^ev_[A-Za-z0-9]+$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exit_status": {
+      "description": "External tool process exit code where applicable; null for in-process tools or blocked calls.",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "const": "tool-result/v1",
+      "description": "Contract version (PRD §17.3). Bump on any breaking change.",
+      "type": "string"
+    },
+    "status": {
+      "description": "ok = executed and parsed; error = executed/attempted and failed with a typed error_code; blocked = policy gate stopped execution before it ran (scope, approval, rate limit). Blocked attempts are audit-logged (SEC-8).",
+      "enum": [
+        "ok",
+        "error",
+        "blocked"
+      ],
+      "type": "string"
+    },
+    "summary": {
+      "description": "One-line, deterministic-where-possible summary of the decision-relevant outcome. No raw output, no secrets.",
+      "maxLength": 500,
+      "type": "string"
+    },
+    "target": {
+      "description": "Target the call acted on (URL, host, IP, or local path), or null for targetless local tools. Must be the scope-validated value, not a model-supplied alias.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tool": {
+      "description": "Registered tool name, e.g. httpx_probe, fs_read, shell_template.",
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "type": "string"
+    },
+    "warnings": {
+      "description": "Non-fatal issues the model/operator should know: truncation, partial parse, stale cache, missing optional tool, redaction applied.",
+      "items": {
+        "maxLength": 300,
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "tool",
+    "status",
+    "target",
+    "summary",
+    "data",
+    "counts",
+    "evidence_id",
+    "cached",
+    "duration_ms",
+    "warnings"
+  ],
+  "title": "RustySec compact tool result envelope",
+  "type": "object"
+}

@@ -1,0 +1,2 @@
+# Tool policy
+Propose typed tool calls only; there is no raw shell. Shell access is allowlisted templates with typed parameters, argument-array execution, confined working directory, environment allowlist, timeout, and output caps. Approvals are explicit, scoped, logged, and revocable; autonomous mode never overrides scope, exclusions, or hard budgets. A blocked envelope is final for that call. Cache hits disclose their age.

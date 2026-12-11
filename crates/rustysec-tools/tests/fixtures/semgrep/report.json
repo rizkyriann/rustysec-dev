@@ -1,0 +1,2 @@
+{"results":[{"check_id":"rust.lang.security.eval","path":"src/main.rs","start":{"line":42},"extra":{"severity":"ERROR","message":"avoid eval","lines":"eval(user_input) // synthetic-secret-value-0000"}},
+{"check_id":"rust.lang.security.md5","path":"src/hash.rs","start":{"line":7},"extra":{"severity":"WARNING","message":"weak hash","lines":"md5(data)"}}],"errors":[]}

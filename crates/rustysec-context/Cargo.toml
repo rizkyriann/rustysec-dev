@@ -1,0 +1,21 @@
+[package]
+name = "rustysec-context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Context assembly, budgeted segment selection, deterministic compression and structured working memory for RustySec"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+rustysec-token = { path = "../rustysec-token" }
+rustysec-skills = { path = "../rustysec-skills" }
+# Message/CompactToolResult types only; no provider or tool execution.
+rustysec-providers = { path = "../rustysec-providers" }
+rustysec-tools = { path = "../rustysec-tools" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

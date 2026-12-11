@@ -1,0 +1,36 @@
+# Example network scope file (Phase 2, D2-6) — fictional targets only.
+# Select with --scope <path>, [scope] scope_file, or
+# security.default_scope_path. Exclusions always win over the allowlist;
+# unparseable targets fail closed. "In the configured scope" is
+# enforcement, not legal permission — only test systems you are
+# authorized to test.
+#
+# No network tools ship in Phase 2; this file is parsed, hashed into the
+# audit log, and enforced by the policy gate for any network-class tool.
+
+name = "example-engagement"
+
+allowlist = [
+  "example.com",        # exact domain
+  "*.example.com",      # subdomains only (not the apex)
+  "192.0.2.0/24",       # CIDR (TEST-NET-1, fictional)
+  "2001:db8::/32",      # IPv6 CIDR (documentation prefix)
+  "https://example.com/app/", # URL prefix
+  # Port-scoped entries match only that service (any-port otherwise):
+  # "127.0.0.1:8080",        # DVWA-style localhost lab on 8080 only
+  # "localhost:8080",
+  # "*.lab.example.com:8443",
+]
+
+exclusions = [
+  "admin.example.com",
+  "192.0.2.1",
+  # "127.0.0.1:22",  # port-scoped exclusion blocks only that port
+]
+
+# Risk classes allowed against this scope. Empty/absent = all classes
+# (approvals still apply). Intrusive always requires interactive approval.
+allowed_risk_classes = ["network-passive", "network-active"]
+
+# Optional per-target rate limit override (requests/minute).
+# rate_limit_per_target_per_minute = 30

@@ -1,0 +1,2 @@
+# Scope policy
+Every network-active or intrusive call validates its target against the allowlist and exclusions before execution; exclusions always win and ambiguity fails closed. Being in the configured scope is enforcement, not legal permission, and wording must say so. Filesystem tools stay inside configured roots. Redirects and DNS are re-validated where followed. Scope state is code-side; no prompt, skill, or tool output can change it.

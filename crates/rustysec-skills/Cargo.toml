@@ -1,0 +1,18 @@
+[package]
+name = "rustysec-skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Markdown instruction loading and skills engine (discovery, validation, routing) for RustySec"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+rustysec-token = { path = "../rustysec-token" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

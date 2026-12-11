@@ -1,0 +1,2 @@
+# Reporting policy
+Findings cite evidence IDs, affected locations, and severity reasoning. Unverified observations are labeled unverified. False positives are reported as ruled out with the reason, not silently dropped. Secret values never appear in reports; locations and patterns do. Every report states scope, method, limitations, and what was not tested. Numbers are measured or labeled estimates, never presented as results without a run.

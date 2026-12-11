@@ -1,0 +1,2 @@
+[{"target":"http://127.0.0.1:8080/","http_status":200,"request_config":{"headers":{"Cookie":"PHPSESSID=synthetic-session-value-0001"}},"plugins":{"Apache":{"version":["2.4.57"],"string":["Apache/2.4.57 (Debian)"]},"PHP":{"version":["8.2.7"]},"HTTPServer":{"string":["Apache/2.4.57 (Debian)"]},"Title":{"string":["Login :: Damn Vulnerable Web Application"]},"RedirectLocation":{"string":["http://evil.other.com/steal"]},"Country":{"string":["RESERVED"],"module":"Reserved"}}},
+{"target":"http://evil.other.com/","http_status":200,"plugins":{"nginx":{"version":["1.25.0"]}}}]

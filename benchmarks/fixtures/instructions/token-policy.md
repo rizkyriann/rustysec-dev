@@ -1,0 +1,2 @@
+# Token policy
+Budget every context segment by source, priority, and estimate. Load only routed skill bodies, reference slices on demand, and advertised tools allowed for the mode. Raw tool output goes to the evidence store; compact envelopes enter context. Bound the loop in code: steps, tool calls, retries, wall-clock, and tokens. Route models by complexity and log the reason. Estimates are labeled; provider-reported usage is authoritative.

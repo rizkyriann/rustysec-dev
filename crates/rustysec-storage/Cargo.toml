@@ -1,0 +1,21 @@
+[package]
+name = "rustysec-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "SQLite storage for RustySec (sessions, usage, audit, evidence)"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+rusqlite.workspace = true
+serde.workspace = true
+# Phase 6 (plan D6-16): workspace deps already in the tree (sha2 since
+# Phase 2, serde_json since Phase 1); zero new external dependencies.
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

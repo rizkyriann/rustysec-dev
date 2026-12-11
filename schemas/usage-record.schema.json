@@ -1,0 +1,150 @@
+{
+  "$id": "https://rustysec.example/schemas/usage-record/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One record per LLM API call (PRD §11.7, §17.3, FR-TOK-5). Provider-reported token counts are preferred; local estimation is a fallback flagged with estimated=true. Estimated cost derives from the user-configurable price table and is always labeled an estimate (assumption A-8). Deterministic (no-model) work creates no usage record. additionalProperties is false by decision: accounting fields change only with a schema_version bump so usage reporting never silently drifts.",
+  "examples": [
+    {
+      "cached_tokens": 1200,
+      "estimated": false,
+      "estimated_cost_usd": 0.0041,
+      "input_tokens": 1834,
+      "model": "configured-model-name",
+      "output_tokens": 412,
+      "phase": "analysis",
+      "provider": "openai-compatible",
+      "schema_version": "usage-record/v1",
+      "session_id": "sess_01JEXAMPLE",
+      "task_id": "task_01JEXAMPLE",
+      "tier": "standard"
+    }
+  ],
+  "properties": {
+    "agent_id": {
+      "default": "main",
+      "description": "Producing agent. MVP is single-agent; the field exists so multi-agent budgets can roll up later without schema rewrite (PRD §10.5).",
+      "type": "string"
+    },
+    "api_calls": {
+      "default": 1,
+      "description": "API calls represented by this record. Normally 1; retries are separate records so retry cost stays visible (PRD §15.3). Aggregated exports may sum records into a value greater than 1.",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "cached_tokens": {
+      "description": "Provider-reported cached input tokens, where supported; 0 when not reported or not applicable. Never assumed (PRD §11.8).",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "created_at": {
+      "description": "UTC timestamp of the call (PRD §17.2).",
+      "format": "date-time",
+      "type": "string"
+    },
+    "estimated": {
+      "description": "True when token counts are locally estimated rather than provider-reported (FR-LLM-5). Cost is an estimate regardless of this flag.",
+      "type": "boolean"
+    },
+    "estimated_cost_usd": {
+      "description": "Estimated cost in USD from the configured price table, including the cached-input multiplier where applicable. Always presented as an estimate.",
+      "minimum": 0,
+      "type": "number"
+    },
+    "id": {
+      "description": "Opaque unique record ID (ULID/UUID class).",
+      "pattern": "^usage_[A-Za-z0-9]+$",
+      "type": "string"
+    },
+    "input_tokens": {
+      "description": "Total input tokens for the call, including cached input where the provider counts it so; reconciliation follows provider semantics and is tested against fixtures (NFR-COST-1).",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "latency_ms": {
+      "description": "Wall-clock request latency in milliseconds, where measured.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "model": {
+      "description": "Configured model name as sent to the provider.",
+      "type": "string"
+    },
+    "output_tokens": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "phase": {
+      "description": "Budget phase the call is charged to (PRD §11.7). Classification calls charge to planning; compression calls charge to analysis.",
+      "enum": [
+        "planning",
+        "analysis",
+        "validation",
+        "reporting"
+      ],
+      "type": "string"
+    },
+    "provider": {
+      "description": "Provider kind, matching config provider.kind.",
+      "enum": [
+        "openai-compatible",
+        "anthropic",
+        "openrouter",
+        "ollama"
+      ],
+      "type": "string"
+    },
+    "est_input_tokens": {
+      "description": "Pre-flight estimator figure for input tokens (Phase 4, plan §11); present only when an estimate was made before the call, for estimator-vs-reported delta. Additive within usage-record/v1.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "est_output_tokens": {
+      "description": "Pre-flight estimator figure for output tokens (Phase 4, plan §11); present only when an estimate was made before the call.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "routing_reason": {
+      "description": "Why this tier/model was selected (task class, escalation trigger, user override) for routing auditability (PRD §11.6). Short, no prompt content.",
+      "maxLength": 300,
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "usage-record/v1",
+      "description": "Contract version (PRD §17.3).",
+      "type": "string"
+    },
+    "session_id": {
+      "pattern": "^sess_[A-Za-z0-9]+$",
+      "type": "string"
+    },
+    "task_id": {
+      "pattern": "^task_[A-Za-z0-9]+$",
+      "type": "string"
+    },
+    "tier": {
+      "description": "Model routing tier (PRD §11.6). The deterministic tier makes no API call and therefore has no usage record.",
+      "enum": [
+        "cheap",
+        "standard",
+        "strong"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "session_id",
+    "task_id",
+    "provider",
+    "model",
+    "tier",
+    "phase",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "estimated_cost_usd",
+    "estimated"
+  ],
+  "title": "RustySec token usage record",
+  "type": "object"
+}

@@ -1,0 +1,3 @@
+{"url":"/api/v2/orders?order_id=99","queryParams":["order_id"],"bodyParams":["coupon"],"method":"GET","type":"fetch"}
+{"url":"https://api.example.com/v2/users","queryParams":[],"method":"POST"}
+{"url":"https://evil.other.com/steal?x=synthetic","queryParams":["x"]}

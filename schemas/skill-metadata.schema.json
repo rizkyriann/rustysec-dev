@@ -1,0 +1,213 @@
+{
+  "$id": "https://rustysec.example/schemas/skill-metadata/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "YAML frontmatter of a SKILL.md, validated after YAML parsing (PRD §12.1, FR-SKILL-4). Required fields are the PRD §12.1 set; autonomy, token_budget_hint, and safety.safety_level are recommended extensions (optional here so PRD-example skills still validate). additionalProperties is false by decision: unknown keys are almost always typos in routing/safety fields, so they fail validation loudly instead of being silently ignored; new fields arrive via schema_version bump. Cross-field rules the schema cannot express (name/category match directory path, required_tools exist in registry, dependency acyclicity, no policy-escalation text) are enforced by the Rust validator.",
+  "examples": [
+    {
+      "category": "reconnaissance",
+      "dependencies": [
+        "scope-validation"
+      ],
+      "description": "Enumerate subdomains for an in-scope domain using passive sources first.",
+      "estimated_context_tokens": 650,
+      "modes": [
+        "bug-bounty",
+        "lab"
+      ],
+      "name": "subdomain-enumeration",
+      "optional_tools": [
+        "amass"
+      ],
+      "output_format": "findings-v1",
+      "required_tools": [
+        "subfinder"
+      ],
+      "risk_class": "network-passive",
+      "safety": {
+        "approval": "assisted-auto",
+        "requires_scope": true
+      },
+      "version": "0.1.0"
+    }
+  ],
+  "properties": {
+    "autonomy": {
+      "description": "Autonomy levels the skill may run under. Absence means all levels, still subject to the policy gate and safety.approval.",
+      "items": {
+        "enum": [
+          "manual",
+          "assisted",
+          "autonomous"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "category": {
+      "description": "Catalog category slug; must match the skills/<category>/ directory (validator-enforced).",
+      "enum": [
+        "reconnaissance",
+        "web-security",
+        "network-security",
+        "linux-security",
+        "windows-ad",
+        "source-code-security",
+        "vulnerability-research",
+        "reporting",
+        "learning"
+      ],
+      "type": "string"
+    },
+    "dependencies": {
+      "description": "Skill names that must be available/loaded for this procedure, e.g. scope-validation. Count toward the per-task skill cap; cycles are a validation error.",
+      "items": {
+        "pattern": "^[a-z][a-z0-9-]*$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "description": {
+      "description": "One concrete sentence: what the skill does, for what target/input. Routing matches on this text; keep it specific (PRD §12.2).",
+      "maxLength": 200,
+      "minLength": 20,
+      "type": "string"
+    },
+    "estimated_context_tokens": {
+      "description": "Measured estimate of the SKILL.md body size in context tokens; the lint-enforced figure (target 500-900, hard cap 1200; see skills/README.md).",
+      "maximum": 1200,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "modes": {
+      "description": "Operation modes the skill may run in (PRD §10.4).",
+      "items": {
+        "enum": [
+          "learn",
+          "lab",
+          "bug-bounty",
+          "audit"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "name": {
+      "description": "Kebab-case skill name; must match its directory name (validator-enforced).",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "type": "string"
+    },
+    "optional_tools": {
+      "description": "Registry tools the skill can use when available; absence degrades gracefully with disclosure.",
+      "items": {
+        "pattern": "^[a-z][a-z0-9_]*$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "output_format": {
+      "description": "Versioned output contract slug, e.g. findings-v1, explanation-v1. Findings follow schemas/finding.schema.json.",
+      "pattern": "^[a-z][a-z0-9-]*-v[0-9]+$",
+      "type": "string"
+    },
+    "references": {
+      "description": "Reference files under the skill's references/ directory, loaded on demand in slices. Bare filenames only; no path traversal.",
+      "items": {
+        "pattern": "^[A-Za-z0-9._-]+\\.md$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "required_tools": {
+      "description": "Registry tool names the procedure requires. Unknown tools fail validation (FR-SKILL-4); a skill must not require a tool with no typed adapter yet. May be empty for pure-knowledge/Learn skills.",
+      "items": {
+        "pattern": "^[a-z][a-z0-9_]*$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "risk_class": {
+      "description": "Highest permission class the procedure can reach (PRD §14.5). Governs approval with autonomy and mode.",
+      "enum": [
+        "read-only",
+        "network-passive",
+        "network-active",
+        "intrusive",
+        "filesystem-write",
+        "shell-template"
+      ],
+      "type": "string"
+    },
+    "safety": {
+      "additionalProperties": false,
+      "description": "Safety prerequisites. These declare requirements; enforcement is the Rust policy gate, never the skill text (PRD §13.2).",
+      "properties": {
+        "approval": {
+          "description": "none = no execution; assisted-auto = auto-runs in Assisted within scope for its risk class; always = explicit approval every run; never-autonomous = approval required even in Autonomous mode.",
+          "enum": [
+            "none",
+            "assisted-auto",
+            "always",
+            "never-autonomous"
+          ],
+          "type": "string"
+        },
+        "requires_scope": {
+          "description": "True when the skill acts on targets and needs an active scope (allowlist + exclusions) before network-active steps (SEC-1/2).",
+          "type": "boolean"
+        },
+        "safety_level": {
+          "description": "standard; elevated = intrusive-adjacent validation; restricted = maintainer review required before distribution.",
+          "enum": [
+            "standard",
+            "elevated",
+            "restricted"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "requires_scope",
+        "approval"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "skill-metadata/v1",
+      "description": "Optional in frontmatter for now; when present it must name this contract. Reserved so future breaking changes are detectable at load time.",
+      "type": "string"
+    },
+    "token_budget_hint": {
+      "description": "Advisory typical task-token budget for this skill's workflow (planning+analysis+validation), used for budget warnings and routing cost awareness. Distinct from estimated_context_tokens, which is the file's own size.",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "version": {
+      "description": "Skill version, semver. Analysis cache entries key on skill version (PRD §11.5), so bump on procedure changes.",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "version",
+    "category",
+    "description",
+    "modes",
+    "required_tools",
+    "risk_class",
+    "estimated_context_tokens",
+    "safety",
+    "output_format"
+  ],
+  "title": "RustySec skill metadata (SKILL.md frontmatter)",
+  "type": "object"
+}

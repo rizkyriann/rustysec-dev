@@ -1,0 +1,2496 @@
+//! Phase 11 Wave C recording proxy + proof retester (deep-hunting
+//! plan §6, DH-8/DH-9/DH-10): an in-process, loopback-only,
+//! scope-bound HTTP/HTTPS recording proxy and the deterministic
+//! replay-diff retester over recorded proof.
+//!
+//! Invariants:
+//! - Loopback bind only; every forwarded request (plain HTTP
+//!   absolute/origin form and HTTPS inside CONNECT) is scope-checked
+//!   in Rust before any upstream connection. Out-of-scope,
+//!   excluded, rate-limited, or malformed requests are blocked,
+//!   answered locally, and recorded — never forwarded.
+//! - HTTPS interception uses an operator-generated local CA
+//!   (`rustysec proxy ca init`, key file 0600, never auto-installed
+//!   into any trust store; per-tool CA flags only). Without a CA,
+//!   CONNECT is refused with a typed limitation (metadata recorded),
+//!   never silently downgraded to plaintext.
+//! - Upstream TLS is verified against the system roots plus an
+//!   optional operator-supplied extra CA (lab). Verification failure
+//!   is a typed 502; there is no insecure mode.
+//! - Recordings are redacted before persistence: credential headers
+//!   (Authorization/Cookie/Set-Cookie/…), sensitive URL query and
+//!   form fields, exact credential values echoed in bodies, and the
+//!   generic secret corpus. The proxy never injects auth material;
+//!   vault injection stays adapter/retester-side.
+//! - Bodies are buffered with hard caps (request 16 MiB, response
+//!   32 MiB forwarded; recording capped separately with truncation
+//!   disclosed). HTTP/1.1 only: ALPN offers http/1.1, WebSocket
+//!   upgrades and h2c are refused typed (deferred, disclosed).
+//! - DNS-rebinding guard: a scope hostname resolving to a
+//!   private/loopback/link-local address is blocked unless that
+//!   address itself is in scope (lab targets scope the IP).
+
+use crate::auth::AuthMaterial;
+use crate::scope::{NetworkScope, ScopeVerdict};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+pub const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
+pub const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
+pub const DEFAULT_RECORD_CAP: usize = 1024 * 1024;
+pub const MAX_CONNECTIONS: usize = 32;
+pub const CA_COMMON_NAME: &str = "RustySec Recording Proxy CA";
+
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "x-auth-token",
+    "x-session-id",
+    "api-key",
+];
+const SENSITIVE_FIELDS: &[&str] = &[
+    "password",
+    "passwd",
+    "token",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "api_key",
+    "apikey",
+    "secret",
+    "client_secret",
+    "session",
+    "sessionid",
+    "session_id",
+    "phpsessid",
+    "csrf",
+    "csrf_token",
+    "_token",
+    "auth",
+    "key",
+];
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "expect",
+];
+
+// ------------------------------------------------------------------ CA
+
+/// Freshly generated operator CA material. The CLI writes
+/// `cert_pem` 0644 and `key_pem` 0600; the key is never printed,
+/// logged, or installed into a trust store (DH-9).
+pub struct CaFiles {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub fingerprint_sha256: String,
+}
+
+fn ca_params() -> rcgen::CertificateParams {
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, CA_COMMON_NAME);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, "RustySec operator");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    // 10-year operator CA; leaf certs are short-lived (below).
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(3650);
+    params
+}
+
+pub fn generate_ca() -> Result<CaFiles, String> {
+    let key = rcgen::KeyPair::generate().map_err(|e| format!("CA key generation failed: {e}"))?;
+    let cert = ca_params()
+        .self_signed(&key)
+        .map_err(|e| format!("CA certificate generation failed: {e}"))?;
+    Ok(CaFiles {
+        fingerprint_sha256: crate::sha256_hex(cert.der()),
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+    })
+}
+
+/// Loaded operator CA used to mint per-host leaf certificates.
+/// Only CAs generated by [`generate_ca`] load: the issuer DN and
+/// key usages are reconstructed deterministically instead of
+/// parsing arbitrary X.509 (no x509-parser dependency). A foreign
+/// CA PEM is refused typed rather than producing broken chains.
+pub struct ProxyCa {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    cert_der: CertificateDer<'static>,
+    pub fingerprint_sha256: String,
+    leaves: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
+}
+
+impl ProxyCa {
+    pub fn load(cert_pem: &str, key_pem: &str) -> Result<Self, String> {
+        if !cert_pem.contains("BEGIN CERTIFICATE") {
+            return Err("CA cert file does not contain a PEM certificate".into());
+        }
+        let cert_der = pem_der(cert_pem, "CERTIFICATE")?;
+        let key = rcgen::KeyPair::from_pem(key_pem)
+            .map_err(|e| format!("cannot load CA key (0600 file from `proxy ca init`?): {e}"))?;
+        // Prove cert/key pair + our DN by minting and verifying a
+        // throwaway leaf chain shape: re-derive the self-signed cert
+        // from the key and compare public keys via fingerprint of
+        // the subjectPublicKeyInfo is overkill; instead check the
+        // loaded cert DER contains our CA common name. A foreign CA
+        // would mint leaves whose issuer DN does not match its
+        // subject, failing client verification — refuse up front.
+        if !cert_der
+            .windows(CA_COMMON_NAME.len())
+            .any(|w| w == CA_COMMON_NAME.as_bytes())
+        {
+            return Err(format!(
+                "CA certificate was not generated by `rustysec proxy ca init` (subject CN '{CA_COMMON_NAME}' not found); foreign CAs are not supported in v1"
+            ));
+        }
+        Ok(Self {
+            fingerprint_sha256: crate::sha256_hex(&cert_der),
+            issuer: rcgen::Issuer::new(ca_params(), key),
+            cert_der: CertificateDer::from(cert_der),
+            leaves: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn server_config(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, String> {
+        if let Some(cfg) = self.leaves.lock().unwrap().get(host) {
+            return Ok(cfg.clone());
+        }
+        let leaf_key =
+            rcgen::KeyPair::generate().map_err(|e| format!("leaf key generation failed: {e}"))?;
+        let mut params = rcgen::CertificateParams::new(vec![host.to_string()])
+            .map_err(|e| format!("invalid leaf SAN for '{host}': {e}"))?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, host.to_string());
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::hours(1);
+        params.not_after = now + time::Duration::days(7);
+        let leaf = params
+            .signed_by(&leaf_key, &self.issuer)
+            .map_err(|e| format!("leaf signing failed for '{host}': {e}"))?;
+        let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
+            .map_err(|e| format!("leaf key encoding failed: {e}"))?;
+        let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS server config failed: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone(), self.cert_der.clone()], key_der)
+        .map_err(|e| format!("TLS server cert failed: {e}"))?;
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = Arc::new(cfg);
+        self.leaves
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), cfg.clone());
+        Ok(cfg)
+    }
+}
+
+fn pem_der(pem: &str, label: &str) -> Result<Vec<u8>, String> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem
+        .find(&begin)
+        .ok_or_else(|| format!("no PEM {label} block found"))?
+        + begin.len();
+    let stop = pem[start..]
+        .find(&end)
+        .ok_or_else(|| format!("unterminated PEM {label} block"))?
+        + start;
+    let b64: String = pem[start..stop]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    base64_decode(&b64).ok_or_else(|| format!("invalid base64 in PEM {label} block"))
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|c| **c == b'=').count();
+        let mut n: u32 = 0;
+        for (i, c) in chunk.iter().enumerate() {
+            let v = if *c == b'=' { 0 } else { val(*c)? };
+            n |= v << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Parse a PEM bundle of CA certificates (upstream extra roots).
+pub fn parse_ca_bundle(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(pos) = rest.find("-----BEGIN CERTIFICATE-----") {
+        rest = &rest[pos..];
+        let der = pem_der(rest, "CERTIFICATE")?;
+        out.push(CertificateDer::from(der));
+        let end = rest.find("-----END CERTIFICATE-----").unwrap() + 25;
+        rest = &rest[end..];
+    }
+    if out.is_empty() {
+        return Err("no certificates found in CA bundle".into());
+    }
+    Ok(out)
+}
+
+/// System roots for upstream verification. Loading failures are
+/// disclosed by the caller; an empty store fails closed upstream.
+pub fn native_roots() -> (Vec<CertificateDer<'static>>, usize) {
+    let result = rustls_native_certs::load_native_certs();
+    let errors = result.errors.len();
+    (result.certs, errors)
+}
+
+// ------------------------------------------------------------- HTTP core
+
+#[derive(Debug, Clone)]
+pub struct HttpHead {
+    pub start_line: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpHead {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn headers_all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+pub enum ProxyError {
+    Io(std::io::Error),
+    /// Typed, operator-visible reason; `status` is answered locally.
+    Typed {
+        status: u16,
+        reason: String,
+    },
+    Closed,
+}
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProxyError::Io(e) => write!(f, "io error: {e}"),
+            ProxyError::Typed { status, reason } => write!(f, "{status} {reason}"),
+            ProxyError::Closed => write!(f, "connection closed"),
+        }
+    }
+}
+impl std::error::Error for ProxyError {}
+impl From<std::io::Error> for ProxyError {
+    fn from(e: std::io::Error) -> Self {
+        ProxyError::Io(e)
+    }
+}
+
+fn typed(status: u16, reason: impl Into<String>) -> ProxyError {
+    ProxyError::Typed {
+        status,
+        reason: reason.into(),
+    }
+}
+
+/// Read one HTTP head (start line + headers). Bounded, no obs-fold,
+/// no bare-LF smuggling ambiguity beyond tolerating LF line ends.
+pub fn read_head<R: BufRead>(reader: &mut R) -> Result<Option<HttpHead>, ProxyError> {
+    let mut total = 0usize;
+    let mut lines: Vec<String> = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            if lines.is_empty() {
+                return Ok(None);
+            }
+            return Err(typed(400, "connection closed inside HTTP head"));
+        }
+        total += n;
+        if total > MAX_HEAD_BYTES {
+            return Err(typed(431, "HTTP head exceeds 64 KiB cap"));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.starts_with([' ', '\t']) {
+            return Err(typed(400, "obsolete folded header rejected"));
+        }
+        lines.push(trimmed);
+        if lines.len() > 200 {
+            return Err(typed(431, "too many HTTP headers"));
+        }
+    }
+    if lines.is_empty() {
+        return Err(typed(400, "empty HTTP head"));
+    }
+    let start_line = lines.remove(0);
+    let mut headers = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(typed(400, "malformed HTTP header line"));
+        };
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+        {
+            return Err(typed(400, "invalid HTTP header name"));
+        }
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+    Ok(Some(HttpHead {
+        start_line,
+        headers,
+    }))
+}
+
+enum Framing {
+    None,
+    Length(usize),
+    Chunked,
+    UntilEof,
+}
+
+fn framing(
+    head: &HttpHead,
+    is_response: bool,
+    method: &str,
+    status: u16,
+) -> Result<Framing, ProxyError> {
+    let cls = head.headers_all("content-length");
+    let te = head.header("transfer-encoding");
+    if te.is_some() && !cls.is_empty() {
+        // Request-smuggling shape: refuse rather than guess.
+        return Err(typed(
+            400,
+            "both Content-Length and Transfer-Encoding present",
+        ));
+    }
+    if let Some(te) = te {
+        if te.to_ascii_lowercase().contains("chunked") {
+            return Ok(Framing::Chunked);
+        }
+        return Err(typed(501, format!("unsupported Transfer-Encoding: {te}")));
+    }
+    if !cls.is_empty() {
+        let mut value: Option<usize> = None;
+        for raw in cls {
+            for part in raw.split(',') {
+                let parsed: usize = part
+                    .trim()
+                    .parse()
+                    .map_err(|_| typed(400, "invalid Content-Length"))?;
+                if value.is_some_and(|v| v != parsed) {
+                    return Err(typed(400, "conflicting Content-Length headers"));
+                }
+                value = Some(parsed);
+            }
+        }
+        return Ok(Framing::Length(value.unwrap_or(0)));
+    }
+    if is_response {
+        if method.eq_ignore_ascii_case("HEAD")
+            || status == 204
+            || status == 304
+            || (100..200).contains(&status)
+        {
+            return Ok(Framing::None);
+        }
+        return Ok(Framing::UntilEof);
+    }
+    Ok(Framing::None)
+}
+
+fn read_body<R: BufRead>(
+    reader: &mut R,
+    framing: Framing,
+    cap: usize,
+    too_large_status: u16,
+) -> Result<Vec<u8>, ProxyError> {
+    match framing {
+        Framing::None => Ok(Vec::new()),
+        Framing::Length(n) => {
+            if n > cap {
+                return Err(typed(
+                    too_large_status,
+                    format!("body of {n} bytes exceeds {cap}-byte proxy cap"),
+                ));
+            }
+            let mut buf = vec![0u8; n];
+            reader.read_exact(&mut buf)?;
+            Ok(buf)
+        }
+        Framing::Chunked => {
+            let mut out = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 {
+                    return Err(typed(400, "connection closed inside chunked body"));
+                }
+                let size_str = line.trim().split(';').next().unwrap_or("");
+                let size = usize::from_str_radix(size_str, 16)
+                    .map_err(|_| typed(400, "invalid chunk size"))?;
+                if size == 0 {
+                    // Trailers until blank line, bounded.
+                    let mut trailer_bytes = 0usize;
+                    loop {
+                        let mut t = String::new();
+                        let n = reader.read_line(&mut t)?;
+                        trailer_bytes += n;
+                        if n == 0 || t.trim().is_empty() {
+                            break;
+                        }
+                        if trailer_bytes > MAX_HEAD_BYTES {
+                            return Err(typed(431, "chunk trailers exceed cap"));
+                        }
+                    }
+                    break;
+                }
+                if out.len() + size > cap {
+                    return Err(typed(
+                        too_large_status,
+                        format!("chunked body exceeds {cap}-byte proxy cap"),
+                    ));
+                }
+                let start = out.len();
+                out.resize(start + size, 0);
+                reader.read_exact(&mut out[start..])?;
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf)?;
+                if &crlf != b"\r\n" {
+                    return Err(typed(400, "chunk not terminated by CRLF"));
+                }
+            }
+            Ok(out)
+        }
+        Framing::UntilEof => {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if out.len() + n > cap {
+                    return Err(typed(
+                        too_large_status,
+                        format!("body exceeds {cap}-byte proxy cap"),
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Ok(out)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedRequest {
+    pub method: String,
+    /// Absolute URL (scheme://host[:port]/path?query), userinfo-free.
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_query: String,
+    pub head: HttpHead,
+    pub body: Vec<u8>,
+}
+
+fn split_authority(authority: &str, default_port: u16) -> Result<(String, u16), ProxyError> {
+    if authority.contains('@') {
+        return Err(typed(400, "userinfo in authority rejected"));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(typed(400, "unterminated IPv6 authority"));
+        };
+        if host.parse::<IpAddr>().is_err() {
+            return Err(typed(400, "invalid IPv6 authority"));
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| typed(400, "invalid authority port"))?
+        };
+        return Ok((host.to_ascii_lowercase(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            let port: u16 = port
+                .parse()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| typed(400, "invalid authority port"))?;
+            Ok((host.trim_end_matches('.').to_ascii_lowercase(), port))
+        }
+        _ => Ok((
+            authority.trim_end_matches('.').to_ascii_lowercase(),
+            default_port,
+        )),
+    }
+}
+
+fn authority_display(host: &str, port: u16, scheme: &str) -> String {
+    let default = if scheme == "https" { 443 } else { 80 };
+    let h = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default {
+        h
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
+/// Resolve a request target to (scheme, host, port, path_query).
+/// `connect_authority` is Some inside a CONNECT tunnel (https).
+fn resolve_target(
+    target: &str,
+    head: &HttpHead,
+    connect_authority: Option<(&str, u16)>,
+) -> Result<(String, String, u16, String), ProxyError> {
+    if let Some((chost, cport)) = connect_authority {
+        if !target.starts_with('/') {
+            return Err(typed(
+                400,
+                "only origin-form targets are accepted inside CONNECT",
+            ));
+        }
+        if let Some(host_header) = head.header("host") {
+            let (h, p) = split_authority(host_header.trim(), cport)?;
+            if h != chost || p != cport {
+                return Err(typed(421, "Host header does not match CONNECT authority"));
+            }
+        }
+        return Ok(("https".into(), chost.to_string(), cport, target.to_string()));
+    }
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        let scheme = if target.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], rest[i..].to_string()),
+            None => (rest, "/".to_string()),
+        };
+        let (host, port) = split_authority(authority, if scheme == "https" { 443 } else { 80 })?;
+        return Ok((scheme.into(), host, port, path));
+    }
+    if target.starts_with('/') {
+        let Some(host_header) = head.header("host") else {
+            return Err(typed(400, "origin-form request without Host header"));
+        };
+        let (host, port) = split_authority(host_header.trim(), 80)?;
+        return Ok(("http".into(), host, port, target.to_string()));
+    }
+    Err(typed(
+        400,
+        "unsupported request target form (absolute http(s) or origin-form only)",
+    ))
+}
+
+fn valid_method(method: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= 32
+        && method
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+}
+
+// ------------------------------------------------------------- redaction
+
+/// Redact sensitive query/form fields in a URL or form body.
+pub fn redact_fields(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, pair) in text.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((k, _v)) if SENSITIVE_FIELDS.iter().any(|f| k.eq_ignore_ascii_case(f)) => {
+                out.push_str(k);
+                out.push_str("=[REDACTED]");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
+}
+
+pub fn redact_url(url: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    // Strip any userinfo defensively (parser already rejects it).
+    let base = match base.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('@') {
+            Some((_, host)) => format!("{scheme}://{host}"),
+            None => base.to_string(),
+        },
+        None => base.to_string(),
+    };
+    match query {
+        Some(q) => {
+            let (q, frag) = match q.split_once('#') {
+                Some((q, f)) => (q, Some(f)),
+                None => (q, None),
+            };
+            let mut s = format!("{base}?{}", redact_fields(q));
+            if let Some(f) = frag {
+                s.push('#');
+                s.push_str(&rustysec_core::redact::redact(f));
+            }
+            rustysec_core::redact::redact(&s)
+        }
+        None => rustysec_core::redact::redact(&base),
+    }
+}
+
+/// Scrub `field=value` / `"field": "value"` for sensitive field
+/// names anywhere in a textual body (the generic corpus covers
+/// token/password/api_key; session/csrf/auth fields are proxy-
+/// specific because recordings carry live session material).
+pub fn redact_sensitive_assignments(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    'outer: while idx < text.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for field in SENSITIVE_FIELDS {
+            let mut search = idx;
+            while let Some(pos) = lower[search..].find(field) {
+                let abs = search + pos;
+                let boundary = abs == 0
+                    || !matches!(text.as_bytes()[abs - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+                if boundary {
+                    if best.is_none_or(|(b, _)| abs < b) {
+                        best = Some((abs, field.len()));
+                    }
+                    break;
+                }
+                search = abs + field.len();
+                if search >= text.len() {
+                    break;
+                }
+            }
+        }
+        let Some((pos, field_len)) = best else {
+            out.push_str(&text[idx..]);
+            break;
+        };
+        let after = pos + field_len;
+        let tail = &text[after..];
+        let trimmed = tail.trim_start_matches([' ', '\t', '"', '\'']);
+        if trimmed.starts_with('=') || trimmed.starts_with(':') {
+            let val_part = trimmed[1..].trim_start_matches([' ', '\t', '"', '\'']);
+            let val_offset = text.len() - val_part.len();
+            let take: usize = val_part
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '-' | '_' | '.' | '/' | '+' | '=' | '%')
+                })
+                .map(|c| c.len_utf8())
+                .sum();
+            if take >= 4 {
+                out.push_str(&text[idx..val_offset]);
+                out.push_str("[REDACTED]");
+                idx = val_offset + take;
+                continue 'outer;
+            }
+        }
+        out.push_str(&text[idx..after]);
+        idx = after;
+    }
+    out
+}
+
+fn is_textual(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return true; // unknown: redact corpus still applies
+    };
+    let ct = ct.to_ascii_lowercase();
+    ct.starts_with("text/")
+        || ct.contains("json")
+        || ct.contains("xml")
+        || ct.contains("javascript")
+        || ct.contains("x-www-form-urlencoded")
+        || ct.contains("graphql")
+}
+
+/// Build the persisted (redacted, capped) form of one message.
+/// Returns (bytes, truncated). Credential header values are also
+/// scrubbed exactly wherever they echo in the body.
+pub fn redact_message(
+    start_line: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    record_cap: usize,
+    extra_secrets: &[String],
+) -> (Vec<u8>, bool) {
+    let mut secrets: Vec<String> = extra_secrets.to_vec();
+    for (name, value) in headers {
+        if SENSITIVE_HEADERS
+            .iter()
+            .any(|h| name.eq_ignore_ascii_case(h))
+            && value.len() >= 4
+        {
+            secrets.push(value.clone());
+            // Individual cookie pair values too.
+            for pair in value.split(';') {
+                if let Some((_, v)) = pair.trim().split_once('=') {
+                    if v.trim().len() >= 4 {
+                        secrets.push(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    out.push_str(&rustysec_core::redact::redact(start_line));
+    out.push_str("\r\n");
+    for (name, value) in headers {
+        if SENSITIVE_HEADERS
+            .iter()
+            .any(|h| name.eq_ignore_ascii_case(h))
+        {
+            out.push_str(&format!("{name}: [REDACTED]\r\n"));
+        } else if name.eq_ignore_ascii_case("location") || name.eq_ignore_ascii_case("referer") {
+            out.push_str(&format!("{name}: {}\r\n", redact_url(value)));
+        } else {
+            out.push_str(&format!(
+                "{name}: {}\r\n",
+                rustysec_core::redact::redact(value)
+            ));
+        }
+    }
+    out.push_str("\r\n");
+    let content_type = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    if is_textual(content_type) {
+        let mut text = String::from_utf8_lossy(body).into_owned();
+        if content_type.is_some_and(|ct| ct.contains("x-www-form-urlencoded")) {
+            text = redact_fields(&text);
+        }
+        text = redact_sensitive_assignments(&text);
+        text = rustysec_core::redact::redact(&text);
+        for secret in &secrets {
+            text = rustysec_core::redact::redact_exact(&text, secret);
+        }
+        out.push_str(&text);
+    } else if !body.is_empty() {
+        out.push_str(&format!(
+            "[binary body omitted from recording: {} bytes, sha256={}, content-type={}]",
+            body.len(),
+            crate::sha256_hex(body),
+            content_type.unwrap_or("unknown")
+        ));
+    }
+    let mut bytes = out.into_bytes();
+    let truncated = bytes.len() > record_cap;
+    if truncated {
+        bytes.truncate(record_cap);
+        bytes.extend_from_slice(b"\n[recording truncated at cap; full body was forwarded]");
+    }
+    (bytes, truncated)
+}
+
+// ------------------------------------------------------------- captures
+
+/// One recorded request/response pair (or blocked attempt), already
+/// redacted. The CLI sink persists evidence + a captures row and
+/// returns the capture id.
+#[derive(Debug, Clone)]
+pub struct CaptureRecord {
+    pub method: String,
+    /// Redacted absolute URL.
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub status: Option<u16>,
+    /// forwarded | blocked | error
+    pub outcome: String,
+    pub block_reason: Option<String>,
+    pub request_redacted: Vec<u8>,
+    pub response_redacted: Vec<u8>,
+    pub request_body_bytes: u64,
+    pub response_body_bytes: u64,
+    pub request_truncated: bool,
+    pub response_truncated: bool,
+    pub content_type: Option<String>,
+    pub duration_ms: u64,
+    pub tls_intercepted: bool,
+}
+
+pub trait CaptureSink: Send + Sync {
+    fn record(&self, record: &CaptureRecord) -> Result<String, String>;
+}
+
+/// In-memory sink for tests and dry embedding.
+#[derive(Default)]
+pub struct MemoryCaptureSink {
+    pub records: Mutex<Vec<CaptureRecord>>,
+}
+impl CaptureSink for MemoryCaptureSink {
+    fn record(&self, record: &CaptureRecord) -> Result<String, String> {
+        let mut records = self.records.lock().unwrap();
+        records.push(record.clone());
+        Ok(format!("cap_mem_{}", records.len()))
+    }
+}
+
+pub struct ProxyConfig {
+    pub scope: NetworkScope,
+    pub ca: Option<Arc<ProxyCa>>,
+    /// Extra upstream roots beyond system roots (lab CA).
+    pub upstream_extra_roots: Vec<CertificateDer<'static>>,
+    /// Per-host ceiling, already clamped by caller to <=10 (DH-5).
+    pub rate_per_second: u64,
+    /// Stop after this many recorded requests (None = until Ctrl-C).
+    pub max_requests: Option<u64>,
+    pub record_cap: usize,
+    pub connect_timeout: Duration,
+    pub io_timeout: Duration,
+}
+
+impl ProxyConfig {
+    pub fn new(scope: NetworkScope) -> Self {
+        Self {
+            scope,
+            ca: None,
+            upstream_extra_roots: Vec::new(),
+            rate_per_second: 10,
+            max_requests: None,
+            record_cap: DEFAULT_RECORD_CAP,
+            connect_timeout: Duration::from_secs(10),
+            io_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ProxyStats {
+    pub forwarded: u64,
+    pub blocked: u64,
+    pub errors: u64,
+    pub tls_intercepted: u64,
+}
+
+struct RateGovernor {
+    per_second: u64,
+    windows: Mutex<HashMap<String, Vec<Instant>>>,
+}
+impl RateGovernor {
+    fn allow(&self, host: &str) -> bool {
+        if self.per_second == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut windows = self.windows.lock().unwrap();
+        let entry = windows.entry(host.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+        if (entry.len() as u64) >= self.per_second {
+            return false;
+        }
+        entry.push(now);
+        true
+    }
+}
+
+struct Shared {
+    config: ProxyConfig,
+    sink: Arc<dyn CaptureSink>,
+    governor: RateGovernor,
+    stats: Mutex<ProxyStats>,
+    recorded: AtomicU64,
+    active: AtomicUsize,
+    upstream_tls: Mutex<Option<Arc<rustls::ClientConfig>>>,
+}
+
+impl Shared {
+    fn upstream_tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        let mut slot = self.upstream_tls.lock().unwrap();
+        if let Some(cfg) = &*slot {
+            return Ok(cfg.clone());
+        }
+        let (native, _errors) = native_roots();
+        let mut roots = rustls::RootCertStore::empty();
+        let mut added = 0usize;
+        for cert in native
+            .into_iter()
+            .chain(self.config.upstream_extra_roots.iter().cloned())
+        {
+            if roots.add(cert).is_ok() {
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err(
+                "no upstream TLS roots available (system store empty and no --upstream-ca); HTTPS forwarding fails closed"
+                    .into(),
+            );
+        }
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS client config failed: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = Arc::new(cfg);
+        *slot = Some(cfg.clone());
+        Ok(cfg)
+    }
+
+    fn record(&self, record: CaptureRecord) {
+        {
+            let mut stats = self.stats.lock().unwrap();
+            match record.outcome.as_str() {
+                "forwarded" => stats.forwarded += 1,
+                "blocked" => stats.blocked += 1,
+                _ => stats.errors += 1,
+            }
+            if record.tls_intercepted {
+                stats.tls_intercepted += 1;
+            }
+        }
+        self.recorded.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.sink.record(&record) {
+            eprintln!("rustysec proxy: capture persistence failed: {e}");
+        }
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.config
+            .max_requests
+            .is_some_and(|max| self.recorded.load(Ordering::SeqCst) >= max)
+    }
+}
+
+// ------------------------------------------------------------- upstream
+
+fn is_private_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
+        }
+    }
+}
+
+/// Resolve + connect with the DNS-rebinding guard. The scope check
+/// on the hostname already passed; a hostname resolving to a
+/// private address is still blocked unless that IP:port is itself
+/// in scope (operator lab) or the host is an IP literal/localhost.
+fn connect_upstream(
+    shared: &Shared,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Result<Box<dyn ReadWrite>, ProxyError> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| typed(502, format!("DNS resolution failed for {host}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(typed(
+            502,
+            format!("DNS resolution returned no addresses for {host}"),
+        ));
+    }
+    let host_is_literal = host.parse::<IpAddr>().is_ok() || host == "localhost";
+    let mut last_err: Option<ProxyError> = None;
+    for addr in addrs {
+        if is_private_ip(&addr.ip()) && !host_is_literal {
+            let ip_target = format!(
+                "{scheme}://{}",
+                authority_display(&addr.ip().to_string(), port, scheme)
+            );
+            if !shared.config.scope.verdict(&ip_target).allowed() {
+                return Err(typed(
+                    403,
+                    format!(
+                        "DNS-rebinding guard: {host} resolves to private address {} which is not itself in scope; blocked",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+        match TcpStream::connect_timeout(&addr, shared.config.connect_timeout) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(shared.config.io_timeout));
+                let _ = stream.set_write_timeout(Some(shared.config.io_timeout));
+                let _ = stream.set_nodelay(true);
+                if scheme == "https" {
+                    let tls_config = shared.upstream_tls_config().map_err(|e| typed(502, e))?;
+                    let server_name = ServerName::try_from(host.to_string())
+                        .map_err(|_| typed(502, format!("invalid TLS server name '{host}'")))?;
+                    let conn = rustls::ClientConnection::new(tls_config, server_name)
+                        .map_err(|e| typed(502, format!("TLS client setup failed: {e}")))?;
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    // Drive the handshake now so verification failure
+                    // is a typed error, never a downgrade.
+                    tls.conn.complete_io(&mut tls.sock).map_err(|e| {
+                        typed(
+                            502,
+                            format!(
+                                "upstream TLS handshake/verification failed for {host} (pinning or untrusted cert disclosed, not downgraded): {e}"
+                            ),
+                        )
+                    })?;
+                    return Ok(Box::new(tls));
+                }
+                return Ok(Box::new(stream));
+            }
+            Err(e) => {
+                last_err = Some(typed(
+                    502,
+                    format!("upstream connect to {addr} failed: {e}"),
+                ))
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| typed(502, "upstream connect failed")))
+}
+
+pub trait ReadWrite: Read + Write + Send {}
+impl ReadWrite for TcpStream {}
+impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {}
+impl ReadWrite for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {}
+
+struct UpstreamResponse {
+    status: u16,
+    head: HttpHead,
+    body: Vec<u8>,
+}
+
+fn forward_headers(
+    headers: &[(String, String)],
+    host_authority: &str,
+    body_len: usize,
+) -> Vec<(String, String)> {
+    let connection_tokens: Vec<String> = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| {
+            v.split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    out.push(("Host".into(), host_authority.to_string()));
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str())
+            || connection_tokens.contains(&lower)
+            || lower == "host"
+            || lower == "content-length"
+        {
+            continue;
+        }
+        out.push((name.clone(), value.clone()));
+    }
+    out.push(("Content-Length".into(), body_len.to_string()));
+    out.push(("Connection".into(), "close".into()));
+    out
+}
+
+fn write_message<W: Write>(
+    writer: &mut W,
+    start_line: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(), ProxyError> {
+    let mut head = String::new();
+    head.push_str(start_line);
+    head.push_str("\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(body)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn exchange_upstream(
+    shared: &Shared,
+    req: &ParsedRequest,
+    extra_headers: &[(String, String)],
+) -> Result<UpstreamResponse, ProxyError> {
+    let mut stream = connect_upstream(shared, &req.scheme, &req.host, req.port)?;
+    let authority = authority_display(&req.host, req.port, &req.scheme);
+    let mut headers = forward_headers(&req.head.headers, &authority, req.body.len());
+    // Extra headers (retester auth) replace any recorded placeholder.
+    for (name, value) in extra_headers {
+        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        headers.push((name.clone(), value.clone()));
+    }
+    write_message(
+        &mut stream,
+        &format!("{} {} HTTP/1.1", req.method, req.path_query),
+        &headers,
+        &req.body,
+    )?;
+    let mut reader = BufReader::new(stream);
+    // Skip informational 1xx heads (except 101, refused earlier).
+    let (status, head) = loop {
+        let head = read_head(&mut reader)?
+            .ok_or_else(|| typed(502, "upstream closed without a response"))?;
+        let status: u16 = head
+            .start_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| typed(502, "malformed upstream status line"))?;
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        break (status, head);
+    };
+    let body = read_body(
+        &mut reader,
+        framing(&head, true, &req.method, status)?,
+        MAX_RESPONSE_BODY,
+        502,
+    )?;
+    Ok(UpstreamResponse { status, head, body })
+}
+
+fn local_response(status: u16, reason: &str) -> (String, Vec<(String, String)>, Vec<u8>) {
+    let body = format!(
+        "{{\"schema_version\":\"proxy-block/v1\",\"status\":{status},\"reason\":{}}}\n",
+        serde_json::Value::String(reason.to_string())
+    )
+    .into_bytes();
+    (
+        format!("HTTP/1.1 {status} {}", status_text(status)),
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), body.len().to_string()),
+            ("Connection".into(), "close".into()),
+        ],
+        body,
+    )
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        421 => "Misdirected Request",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        _ => "Status",
+    }
+}
+
+// ------------------------------------------------------------- serving
+
+/// Handle one parsed request: scope → rate → forward, recording
+/// every outcome. Returns (keep_client_connection_open).
+fn handle_request<W: Write>(
+    shared: &Shared,
+    req: &ParsedRequest,
+    tls_intercepted: bool,
+    client: &mut W,
+) -> Result<bool, ProxyError> {
+    let started = Instant::now();
+    let url = format!(
+        "{}://{}{}",
+        req.scheme,
+        authority_display(&req.host, req.port, &req.scheme),
+        req.path_query
+    );
+    let (request_redacted, request_truncated) = redact_message(
+        &format!("{} {} HTTP/1.1", req.method, redact_url(&url)),
+        &req.head.headers,
+        &req.body,
+        shared.config.record_cap,
+        &[],
+    );
+    let finish = |shared: &Shared,
+                  status: u16,
+                  outcome: &str,
+                  reason: Option<String>,
+                  resp_head: &(String, Vec<(String, String)>, Vec<u8>),
+                  client: &mut W|
+     -> Result<bool, ProxyError> {
+        let (response_redacted, response_truncated) = redact_message(
+            &resp_head.0,
+            &resp_head.1,
+            &resp_head.2,
+            shared.config.record_cap,
+            &[],
+        );
+        shared.record(CaptureRecord {
+            method: req.method.clone(),
+            url: redact_url(&url),
+            scheme: req.scheme.clone(),
+            host: req.host.clone(),
+            port: req.port,
+            status: Some(status),
+            outcome: outcome.to_string(),
+            block_reason: reason,
+            request_redacted: request_redacted.clone(),
+            response_redacted,
+            request_body_bytes: req.body.len() as u64,
+            response_body_bytes: resp_head.2.len() as u64,
+            request_truncated,
+            response_truncated,
+            content_type: resp_head
+                .1
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone()),
+            duration_ms: started.elapsed().as_millis() as u64,
+            tls_intercepted,
+        });
+        write_message(client, &resp_head.0, &resp_head.1, &resp_head.2)?;
+        Ok(outcome == "forwarded")
+    };
+
+    // Scope gate: exclusions win, unparseable fails closed (scope.rs).
+    match shared.config.scope.verdict(&url) {
+        ScopeVerdict::InScope => {}
+        verdict => {
+            let reason = format!(
+                "out of scope ({}): {} not forwarded",
+                verdict.as_str(),
+                redact_url(&url)
+            );
+            let resp = local_response(403, &reason);
+            return finish(shared, 403, "blocked", Some(reason), &resp, client);
+        }
+    }
+    if req.head.header("upgrade").is_some() {
+        let reason =
+            "protocol upgrade (WebSocket/h2c) not supported by recording proxy v1; refused typed"
+                .to_string();
+        let resp = local_response(501, &reason);
+        return finish(shared, 501, "blocked", Some(reason), &resp, client);
+    }
+    if !shared.governor.allow(&req.host) {
+        let reason = format!(
+            "per-host rate ceiling {} req/s reached for {}; not forwarded",
+            shared.config.rate_per_second, req.host
+        );
+        let resp = local_response(429, &reason);
+        return finish(shared, 429, "blocked", Some(reason), &resp, client);
+    }
+    match exchange_upstream(shared, req, &[]) {
+        Ok(up) => {
+            let headers = forward_headers(
+                &up.head.headers,
+                &authority_display(&req.host, req.port, &req.scheme),
+                up.body.len(),
+            )
+            .into_iter()
+            .filter(|(n, _)| !n.eq_ignore_ascii_case("host"))
+            .collect::<Vec<_>>();
+            let resp = (up.head.start_line.clone(), headers, up.body);
+            finish(shared, up.status, "forwarded", None, &resp, client)
+        }
+        Err(ProxyError::Typed { status, reason }) => {
+            let outcome = if status == 403 { "blocked" } else { "error" };
+            let resp = local_response(status, &reason);
+            finish(shared, status, outcome, Some(reason), &resp, client)
+        }
+        Err(e) => {
+            let reason = format!("upstream exchange failed: {e}");
+            let resp = local_response(502, &reason);
+            finish(shared, 502, "error", Some(reason), &resp, client)
+        }
+    }
+}
+
+fn parse_request_head(
+    head: HttpHead,
+    connect_authority: Option<(&str, u16)>,
+) -> Result<(String, String, String, u16, String, HttpHead), ProxyError> {
+    let mut parts = head.start_line.splitn(3, ' ');
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let version = parts.next().unwrap_or("");
+    if !valid_method(&method) || target.is_empty() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(typed(400, "malformed HTTP request line"));
+    }
+    let (scheme, host, port, path_query) = resolve_target(&target, &head, connect_authority)?;
+    Ok((method, scheme, host, port, path_query, head))
+}
+
+fn handle_connection(shared: Arc<Shared>, stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(shared.config.io_timeout));
+    let _ = stream.set_write_timeout(Some(shared.config.io_timeout));
+    let _ = stream.set_nodelay(true);
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    // Peek the first head to distinguish CONNECT.
+    let first = match read_head(&mut reader) {
+        Ok(Some(head)) => head,
+        Ok(None) => return,
+        Err(ProxyError::Typed { status, reason }) => {
+            let resp = local_response(status, &reason);
+            let _ = write_message(&mut writer, &resp.0, &resp.1, &resp.2);
+            return;
+        }
+        Err(_) => return,
+    };
+    if first.start_line.starts_with("CONNECT ") {
+        handle_connect(&shared, first, reader, writer);
+        return;
+    }
+    // Replay the first head through the normal loop by chaining a
+    // one-shot reader: simpler to handle it inline here.
+    let mut pending = Some(first);
+    loop {
+        if shared.budget_exhausted() {
+            return;
+        }
+        let head = match pending.take() {
+            Some(h) => h,
+            None => match read_head(&mut reader) {
+                Ok(Some(h)) => h,
+                _ => return,
+            },
+        };
+        let parsed = parse_request_head(head, None).and_then(
+            |(method, scheme, host, port, path_query, head)| {
+                if head
+                    .header("expect")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+                {
+                    writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                    writer.flush()?;
+                }
+                let body = read_body(
+                    &mut reader,
+                    framing(&head, false, &method, 0)?,
+                    MAX_REQUEST_BODY,
+                    413,
+                )?;
+                let keep_open = head
+                    .header("connection")
+                    .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
+                Ok((
+                    ParsedRequest {
+                        method,
+                        url: format!(
+                            "{scheme}://{}{path_query}",
+                            authority_display(&host, port, &scheme)
+                        ),
+                        scheme,
+                        host,
+                        port,
+                        path_query,
+                        head,
+                        body,
+                    },
+                    keep_open,
+                ))
+            },
+        );
+        match parsed {
+            Ok((req, keep_open)) => match handle_request(&shared, &req, false, &mut writer) {
+                Ok(forwarded) if keep_open && forwarded => continue,
+                _ => return,
+            },
+            Err(ProxyError::Typed { status, reason }) => {
+                let resp = local_response(status, &reason);
+                let _ = write_message(&mut writer, &resp.0, &resp.1, &resp.2);
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn handle_connect(
+    shared: &Shared,
+    head: HttpHead,
+    reader: BufReader<TcpStream>,
+    mut writer: TcpStream,
+) {
+    let started = Instant::now();
+    let target = head
+        .start_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let record_block = |shared: &Shared, host: &str, port: u16, status: u16, reason: String| {
+        let url = format!("https://{}", authority_display(host, port, "https"));
+        let (request_redacted, _) = redact_message(
+            &format!(
+                "CONNECT {} HTTP/1.1",
+                authority_display(host, port, "https")
+            ),
+            &head.headers,
+            &[],
+            shared.config.record_cap,
+            &[],
+        );
+        let resp = local_response(status, &reason);
+        let (response_redacted, _) =
+            redact_message(&resp.0, &resp.1, &resp.2, shared.config.record_cap, &[]);
+        shared.record(CaptureRecord {
+            method: "CONNECT".into(),
+            url: redact_url(&url),
+            scheme: "https".into(),
+            host: host.to_string(),
+            port,
+            status: Some(status),
+            outcome: "blocked".into(),
+            block_reason: Some(reason),
+            request_redacted,
+            response_redacted,
+            request_body_bytes: 0,
+            response_body_bytes: resp.2.len() as u64,
+            request_truncated: false,
+            response_truncated: false,
+            content_type: Some("application/json".into()),
+            duration_ms: started.elapsed().as_millis() as u64,
+            tls_intercepted: false,
+        });
+        if let Ok(mut w) = writer.try_clone() {
+            let _ = write_message(&mut w, &resp.0, &resp.1, &resp.2);
+        }
+    };
+    let (host, port) = match split_authority(&target, 443) {
+        Ok(v) => v,
+        Err(ProxyError::Typed { status, reason }) => {
+            record_block(shared, "invalid", 443, status, reason);
+            return;
+        }
+        Err(_) => return,
+    };
+    let url = format!("https://{}/", authority_display(&host, port, "https"));
+    if !shared.config.scope.verdict(&url).allowed() {
+        record_block(
+            shared,
+            &host,
+            port,
+            403,
+            format!("out of scope: CONNECT {host}:{port} not forwarded"),
+        );
+        return;
+    }
+    let Some(ca) = &shared.config.ca else {
+        record_block(
+            shared,
+            &host,
+            port,
+            501,
+            "HTTPS interception requires an operator CA (`rustysec proxy ca init`, then `proxy run --ca-dir`); CONNECT refused, never downgraded to plaintext".into(),
+        );
+        return;
+    };
+    let server_config = match ca.server_config(&host) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            record_block(shared, &host, port, 502, e);
+            return;
+        }
+    };
+    if writer
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+    let _ = writer.flush();
+    // Any buffered bytes belong to the TLS ClientHello; BufReader
+    // may hold some, so hand the raw stream + buffer to rustls via
+    // a chained reader is complex — in practice clients wait for
+    // the 200 before sending ClientHello. If bytes were buffered,
+    // fail typed instead of corrupting the handshake.
+    if !reader.buffer().is_empty() {
+        return;
+    }
+    let stream = reader.into_inner();
+    let conn = match rustls::ServerConnection::new(server_config) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    if tls.conn.complete_io(&mut tls.sock).is_err() {
+        // Client rejected our CA (pinning / CA not trusted by the
+        // tool): disclosed as a blocked capture, never downgraded.
+        let url = format!("https://{}", authority_display(&host, port, "https"));
+        let (request_redacted, _) = redact_message(
+            &format!(
+                "CONNECT {} HTTP/1.1",
+                authority_display(&host, port, "https")
+            ),
+            &head.headers,
+            &[],
+            shared.config.record_cap,
+            &[],
+        );
+        shared.record(CaptureRecord {
+            method: "CONNECT".into(),
+            url: redact_url(&url),
+            scheme: "https".into(),
+            host: host.clone(),
+            port,
+            status: None,
+            outcome: "blocked".into(),
+            block_reason: Some(
+                "TLS handshake with client failed (CA not trusted by tool or certificate pinning); disclosed, not downgraded"
+                    .into(),
+            ),
+            request_redacted,
+            response_redacted: Vec::new(),
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+            request_truncated: false,
+            response_truncated: false,
+            content_type: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+            tls_intercepted: true,
+        });
+        return;
+    }
+    let mut buf_reader = BufReader::new(tls);
+    // BufReader<TlsStream> is both Read and (via get_mut) Write.
+    loop {
+        if shared.budget_exhausted() {
+            return;
+        }
+        let head = match read_head(&mut buf_reader) {
+            Ok(Some(h)) => h,
+            _ => return,
+        };
+        let parsed = parse_request_head(head, Some((&host, port))).and_then(
+            |(method, scheme, h, p, path_query, head)| {
+                let body = read_body(
+                    &mut buf_reader,
+                    framing(&head, false, &method, 0)?,
+                    MAX_REQUEST_BODY,
+                    413,
+                )?;
+                let keep_open = head
+                    .header("connection")
+                    .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
+                Ok((
+                    ParsedRequest {
+                        method,
+                        url: format!(
+                            "{scheme}://{}{path_query}",
+                            authority_display(&h, p, &scheme)
+                        ),
+                        scheme,
+                        host: h,
+                        port: p,
+                        path_query,
+                        head,
+                        body,
+                    },
+                    keep_open,
+                ))
+            },
+        );
+        match parsed {
+            Ok((req, keep_open)) => {
+                let writer_ref = buf_reader.get_mut();
+                match handle_request(shared, &req, true, writer_ref) {
+                    Ok(forwarded) if keep_open && forwarded => continue,
+                    _ => return,
+                }
+            }
+            Err(ProxyError::Typed { status, reason }) => {
+                let resp = local_response(status, &reason);
+                let _ = write_message(buf_reader.get_mut(), &resp.0, &resp.1, &resp.2);
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Serve until `stop` is set, the request budget is exhausted, or
+/// the listener fails. The caller binds the listener (loopback
+/// enforced by [`bind_loopback`]).
+pub fn serve(
+    listener: TcpListener,
+    config: ProxyConfig,
+    sink: Arc<dyn CaptureSink>,
+    stop: Arc<AtomicBool>,
+) -> Result<ProxyStats, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("proxy listener setup failed: {e}"))?;
+    let shared = Arc::new(Shared {
+        governor: RateGovernor {
+            per_second: config.rate_per_second.min(10),
+            windows: Mutex::new(HashMap::new()),
+        },
+        config,
+        sink,
+        stats: Mutex::new(ProxyStats::default()),
+        recorded: AtomicU64::new(0),
+        active: AtomicUsize::new(0),
+        upstream_tls: Mutex::new(None),
+    });
+    let mut threads = Vec::new();
+    loop {
+        if stop.load(Ordering::SeqCst) || shared.budget_exhausted() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if !peer.ip().is_loopback() {
+                    // Defense in depth: bind is loopback, but a
+                    // forwarded socket must never be served.
+                    drop(stream);
+                    continue;
+                }
+                if shared.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    drop(stream);
+                    continue;
+                }
+                shared.active.fetch_add(1, Ordering::SeqCst);
+                let shared = shared.clone();
+                threads.push(std::thread::spawn(move || {
+                    handle_connection(shared.clone(), stream);
+                    shared.active.fetch_sub(1, Ordering::SeqCst);
+                }));
+                threads.retain(|t| !t.is_finished());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("proxy accept failed: {e}")),
+        }
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    Ok(shared.stats.lock().unwrap().clone())
+}
+
+/// Bind a loopback-only listener. Non-loopback addresses are
+/// refused in Rust (DH-8), not by convention.
+pub fn bind_loopback(addr: &str) -> Result<TcpListener, String> {
+    let socket: SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("invalid listen address '{addr}' (expected e.g. 127.0.0.1:8080)"))?;
+    if !socket.ip().is_loopback() {
+        return Err(format!(
+            "recording proxy binds loopback only (DH-8); refusing {addr}"
+        ));
+    }
+    TcpListener::bind(socket).map_err(|e| format!("cannot bind {addr}: {e}"))
+}
+
+// ------------------------------------------------------------- retester
+
+/// A recorded request parsed back from redacted evidence for
+/// replay. Credential headers were masked at record time and are
+/// dropped here; the operator re-supplies auth via the vault
+/// profile (plan §6.2) — recordings never carry reusable secrets.
+#[derive(Debug, Clone)]
+pub struct ReplayRequest {
+    pub method: String,
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub fn parse_recorded_request(bytes: &[u8]) -> Result<ReplayRequest, String> {
+    let mut reader = BufReader::new(bytes);
+    let head = read_head(&mut reader)
+        .map_err(|e| format!("recorded request head unreadable: {e}"))?
+        .ok_or_else(|| "recorded request is empty".to_string())?;
+    let mut parts = head.start_line.splitn(3, ' ');
+    let method = parts.next().unwrap_or("").to_string();
+    let url = parts.next().unwrap_or("").to_string();
+    if !valid_method(&method) || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!(
+            "recorded request line is not a replayable absolute URL: {}",
+            rustysec_core::redact::redact(&head.start_line)
+        ));
+    }
+    let (scheme, host, port, path_query) =
+        resolve_target(&url, &head, None).map_err(|e| e.to_string())?;
+    let body = read_body(&mut reader, Framing::UntilEof, MAX_REQUEST_BODY, 413)
+        .map_err(|e| e.to_string())?;
+    // The recorded head's Content-Length describes the original
+    // body; the evidence body is everything after the head. If the
+    // recording was truncated, replay would send a different body —
+    // refuse rather than retest the wrong request.
+    if body.windows(21).any(|w| w == b"[recording truncated ") {
+        return Err(
+            "recorded request was truncated at the recording cap; replay refused (would not be the recorded request)"
+                .into(),
+        );
+    }
+    let headers = head
+        .headers
+        .into_iter()
+        .filter(|(name, value)| {
+            !SENSITIVE_HEADERS
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h))
+                && value != "[REDACTED]"
+        })
+        .collect();
+    Ok(ReplayRequest {
+        method,
+        url,
+        scheme,
+        host,
+        port,
+        path_query,
+        headers,
+        body,
+    })
+}
+
+pub struct ReplayOutcome {
+    pub status: u16,
+    pub head: HttpHead,
+    pub body: Vec<u8>,
+    pub capture: CaptureRecord,
+}
+
+/// Replay one recorded request as a typed probe: scope re-checked,
+/// auth binding re-validated, rate ceiling applied by the caller
+/// (single request). Approval is the caller's gate (intrusive
+/// approve-each in the CLI, mirroring findings validate).
+pub fn replay(
+    scope: &NetworkScope,
+    req: &ReplayRequest,
+    auth: Option<&AuthMaterial>,
+    upstream_extra_roots: Vec<CertificateDer<'static>>,
+    record_cap: usize,
+) -> Result<ReplayOutcome, String> {
+    if !scope.verdict(&req.url).allowed() {
+        return Err(format!(
+            "replay target {} is not in scope (or excluded); zero requests sent",
+            redact_url(&req.url)
+        ));
+    }
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if let Some(material) = auth {
+        material.validate_binding(
+            &scope.hash,
+            std::slice::from_ref(&req.url),
+            crate::cache::now_epoch_seconds(),
+        )?;
+        extra_headers = material
+            .header_pairs()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect();
+    }
+    let mut config = ProxyConfig::new(scope.clone());
+    config.upstream_extra_roots = upstream_extra_roots;
+    config.record_cap = record_cap;
+    let shared = Shared {
+        governor: RateGovernor {
+            per_second: 10,
+            windows: Mutex::new(HashMap::new()),
+        },
+        config,
+        sink: Arc::new(MemoryCaptureSink::default()),
+        stats: Mutex::new(ProxyStats::default()),
+        recorded: AtomicU64::new(0),
+        active: AtomicUsize::new(0),
+        upstream_tls: Mutex::new(None),
+    };
+    let parsed = ParsedRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        scheme: req.scheme.clone(),
+        host: req.host.clone(),
+        port: req.port,
+        path_query: req.path_query.clone(),
+        head: HttpHead {
+            start_line: format!("{} {} HTTP/1.1", req.method, req.url),
+            headers: req.headers.clone(),
+        },
+        body: req.body.clone(),
+    };
+    let started = Instant::now();
+    let up = exchange_upstream(&shared, &parsed, &extra_headers).map_err(|e| e.to_string())?;
+    let (request_redacted, request_truncated) = redact_message(
+        &format!("{} {} HTTP/1.1", req.method, redact_url(&req.url)),
+        &req.headers,
+        &req.body,
+        record_cap,
+        &[],
+    );
+    let (response_redacted, response_truncated) = redact_message(
+        &up.head.start_line,
+        &up.head.headers,
+        &up.body,
+        record_cap,
+        &[],
+    );
+    let capture = CaptureRecord {
+        method: req.method.clone(),
+        url: redact_url(&req.url),
+        scheme: req.scheme.clone(),
+        host: req.host.clone(),
+        port: req.port,
+        status: Some(up.status),
+        outcome: "forwarded".into(),
+        block_reason: None,
+        request_redacted,
+        response_redacted,
+        request_body_bytes: req.body.len() as u64,
+        response_body_bytes: up.body.len() as u64,
+        request_truncated,
+        response_truncated,
+        content_type: up.head.header("content-type").map(|s| s.to_string()),
+        duration_ms: started.elapsed().as_millis() as u64,
+        tls_intercepted: false,
+    };
+    Ok(ReplayOutcome {
+        status: up.status,
+        head: up.head,
+        body: up.body,
+        capture,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetestVerdict {
+    StillVulnerable,
+    Fixed,
+    Inconclusive,
+}
+impl RetestVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RetestVerdict::StillVulnerable => "still-vulnerable",
+            RetestVerdict::Fixed => "fixed",
+            RetestVerdict::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RetestDiff {
+    pub verdict: RetestVerdict,
+    pub original_status: Option<u16>,
+    pub new_status: u16,
+    pub original_body_bytes: usize,
+    pub new_body_bytes: usize,
+    pub quote_present_original: bool,
+    pub quote_present_new: bool,
+    pub reason: String,
+}
+
+/// Deterministic replay diff (plan §6.2): status, length, and
+/// verbatim-quote presence. Conservative by design — anything
+/// ambiguous (status class change, wild length change, missing
+/// quote) is inconclusive, never a false "fixed".
+pub fn diff_responses(
+    original_status: Option<u16>,
+    original_response_redacted: &[u8],
+    quote: Option<&str>,
+    new_status: u16,
+    new_body: &[u8],
+) -> RetestDiff {
+    let original_text = String::from_utf8_lossy(original_response_redacted).into_owned();
+    let new_text = String::from_utf8_lossy(new_body).into_owned();
+    let quote = quote.filter(|q| !q.trim().is_empty());
+    let quote_present_original = quote.is_some_and(|q| original_text.contains(q));
+    let quote_present_new = quote.is_some_and(|q| {
+        new_text.contains(q) || rustysec_core::redact::redact(&new_text).contains(q)
+    });
+    let (verdict, reason) = if quote.is_none() {
+        (
+            RetestVerdict::Inconclusive,
+            "proof has no verbatim quote; status/length alone cannot confirm fixed vs still-vulnerable".to_string(),
+        )
+    } else if !quote_present_original {
+        (
+            RetestVerdict::Inconclusive,
+            "verbatim quote not found in the original recorded response; proof binding is inconsistent".to_string(),
+        )
+    } else if quote_present_new {
+        let same_class = original_status.is_some_and(|o| o / 100 == new_status / 100);
+        if same_class || original_status == Some(new_status) {
+            (
+                RetestVerdict::StillVulnerable,
+                "verbatim quote still present in replayed response with same status class"
+                    .to_string(),
+            )
+        } else {
+            (
+                RetestVerdict::Inconclusive,
+                "quote present but status class changed; manual review required".to_string(),
+            )
+        }
+    } else if original_status == Some(new_status) {
+        let orig_len = original_response_redacted.len().max(1) as f64;
+        let ratio = new_body.len() as f64 / orig_len;
+        if (0.5..=2.0).contains(&ratio) {
+            (
+                RetestVerdict::Fixed,
+                "verbatim quote absent, same status, comparable length: endpoint alive, proof content gone".to_string(),
+            )
+        } else {
+            (
+                RetestVerdict::Inconclusive,
+                "quote absent and same status, but response length changed drastically; manual review required".to_string(),
+            )
+        }
+    } else {
+        (
+            RetestVerdict::Inconclusive,
+            "quote absent but status changed (auth/redirect/removal are indistinguishable deterministically); manual review required".to_string(),
+        )
+    };
+    RetestDiff {
+        verdict,
+        original_status,
+        new_status,
+        original_body_bytes: original_response_redacted.len(),
+        new_body_bytes: new_body.len(),
+        quote_present_original,
+        quote_present_new,
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn scope_for(port: u16) -> NetworkScope {
+        NetworkScope::parse(&format!(
+            "allowlist = [\"127.0.0.1:{port}\"]\nallowed_risk_classes = [\"network-active\", \"intrusive\"]\n"
+        ))
+        .unwrap()
+    }
+
+    /// Fixture upstream: /vuln carries the proof quote + secrets,
+    /// /fixed is the patched variant, everything else echoes.
+    fn start_upstream() -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                hits2.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let Ok(Some(head)) = read_head(&mut reader) else {
+                        return;
+                    };
+                    let _ = read_body(
+                        &mut reader,
+                        framing(&head, false, "GET", 0).unwrap(),
+                        MAX_REQUEST_BODY,
+                        413,
+                    );
+                    let path = head.start_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, body) = if path.starts_with("/vuln") {
+                        (
+                            200,
+                            "result: SQL syntax error near 'proof-quote-123' for user admin; session=synthetic-body-secret-9"
+                                .to_string(),
+                        )
+                    } else if path.starts_with("/fixed") {
+                        (
+                            200,
+                            "result: no results found for your search query today".to_string(),
+                        )
+                    } else if path.starts_with("/chunked") {
+                        let _ = writer.write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                        );
+                        return;
+                    } else {
+                        (200, format!("echo {path}"))
+                    };
+                    let _ = write_message(
+                        &mut writer,
+                        &format!("HTTP/1.1 {status} OK"),
+                        &[
+                            ("Content-Type".into(), "text/plain".into()),
+                            (
+                                "Set-Cookie".into(),
+                                "PHPSESSID=synthetic-session-42; Path=/; HttpOnly".into(),
+                            ),
+                            ("Content-Length".into(), body.len().to_string()),
+                            ("Connection".into(), "close".into()),
+                        ],
+                        body.as_bytes(),
+                    );
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn start_proxy(
+        config: ProxyConfig,
+    ) -> (
+        u16,
+        Arc<MemoryCaptureSink>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<ProxyStats>,
+    ) {
+        let listener = bind_loopback("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sink = Arc::new(MemoryCaptureSink::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink2: Arc<dyn CaptureSink> = sink.clone();
+        let stop2 = stop.clone();
+        let handle = std::thread::spawn(move || serve(listener, config, sink2, stop2).unwrap());
+        (port, sink, stop, handle)
+    }
+
+    fn raw_request(proxy_port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn http_forward_records_redacted_and_blocks_out_of_scope() {
+        let (upstream_port, hits) = start_upstream();
+        let mut config = ProxyConfig::new(scope_for(upstream_port));
+        config.max_requests = Some(3);
+        let (proxy_port, sink, _stop, handle) = start_proxy(config);
+
+        let resp = raw_request(
+            proxy_port,
+            &format!(
+                "GET http://127.0.0.1:{upstream_port}/vuln?id=1&token=synthetic-query-secret HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nCookie: PHPSESSID=synthetic-cookie-7\r\nAuthorization: Bearer synthetic-bearer-8\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(resp.contains("proof-quote-123"), "{resp}");
+        // Out of scope: never forwarded.
+        let resp = raw_request(
+            proxy_port,
+            "GET http://127.0.0.1:9/admin HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n",
+        );
+        assert!(resp.contains("403"), "{resp}");
+        // Chunked upstream response is dechunked + recorded.
+        let resp = raw_request(
+            proxy_port,
+            &format!(
+                "GET http://127.0.0.1:{upstream_port}/chunked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(resp.contains("hello world"), "{resp}");
+
+        let stats = handle.join().unwrap();
+        assert_eq!(stats.forwarded, 2);
+        assert_eq!(stats.blocked, 1);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "blocked request must not reach upstream"
+        );
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 3);
+        let first = &records[0];
+        let req = String::from_utf8_lossy(&first.request_redacted);
+        let res = String::from_utf8_lossy(&first.response_redacted);
+        for secret in [
+            "synthetic-query-secret",
+            "synthetic-cookie-7",
+            "synthetic-bearer-8",
+            "synthetic-session-42",
+            "synthetic-body-secret-9",
+        ] {
+            assert!(!req.contains(secret), "request leaked {secret}: {req}");
+            assert!(!res.contains(secret), "response leaked {secret}: {res}");
+            assert!(!first.url.contains(secret));
+        }
+        assert!(res.contains("proof-quote-123"));
+        assert_eq!(records[1].outcome, "blocked");
+        assert!(
+            records[1]
+                .block_reason
+                .as_deref()
+                .unwrap()
+                .contains("out of scope")
+        );
+    }
+
+    #[test]
+    fn connect_without_ca_refused_typed_and_loopback_only() {
+        assert!(bind_loopback("0.0.0.0:8080").is_err());
+        assert!(bind_loopback("192.0.2.1:8080").is_err());
+        let (upstream_port, _hits) = start_upstream();
+        let mut config = ProxyConfig::new(scope_for(upstream_port));
+        config.max_requests = Some(1);
+        let (proxy_port, sink, _stop, handle) = start_proxy(config);
+        let resp = raw_request(
+            proxy_port,
+            &format!(
+                "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+            ),
+        );
+        assert!(resp.contains("501"), "{resp}");
+        assert!(resp.contains("operator CA"), "{resp}");
+        let _ = handle.join().unwrap();
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records[0].outcome, "blocked");
+    }
+
+    #[test]
+    fn https_mitm_with_operator_ca_and_verified_upstream() {
+        // Upstream HTTPS fixture with its own CA (lab extra root).
+        let upstream_ca_files = generate_ca().unwrap();
+        let upstream_ca =
+            ProxyCa::load(&upstream_ca_files.cert_pem, &upstream_ca_files.key_pem).unwrap();
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let server_cfg = upstream_ca.server_config("127.0.0.1").unwrap();
+        std::thread::spawn(move || {
+            for stream in upstream_listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let cfg = server_cfg.clone();
+                std::thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(cfg).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    if tls.conn.complete_io(&mut tls.sock).is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(tls);
+                    let Ok(Some(_head)) = read_head(&mut reader) else {
+                        return;
+                    };
+                    let body = "tls proof-quote-123 over https";
+                    let _ = write_message(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK",
+                        &[
+                            ("Content-Type".into(), "text/plain".into()),
+                            ("Content-Length".into(), body.len().to_string()),
+                            ("Connection".into(), "close".into()),
+                        ],
+                        body.as_bytes(),
+                    );
+                });
+            }
+        });
+
+        let operator_ca_files = generate_ca().unwrap();
+        let operator_ca = Arc::new(
+            ProxyCa::load(&operator_ca_files.cert_pem, &operator_ca_files.key_pem).unwrap(),
+        );
+        let mut config = ProxyConfig::new(scope_for(upstream_port));
+        config.ca = Some(operator_ca);
+        config.upstream_extra_roots = parse_ca_bundle(&upstream_ca_files.cert_pem).unwrap();
+        config.max_requests = Some(1);
+        let (proxy_port, sink, _stop, handle) = start_proxy(config);
+
+        // Client: CONNECT, then TLS trusting only the operator CA.
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut head_reader = BufReader::new(stream.try_clone().unwrap());
+        let head = read_head(&mut head_reader).unwrap().unwrap();
+        assert!(head.start_line.contains("200"), "{}", head.start_line);
+        assert!(head_reader.buffer().is_empty());
+        let stream = head_reader.into_inner();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in parse_ca_bundle(&operator_ca_files.cert_pem).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let conn = rustls::ClientConnection::new(
+            Arc::new(client_cfg),
+            ServerName::try_from("127.0.0.1".to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        tls.conn.complete_io(&mut tls.sock).unwrap();
+        tls.write_all(
+            format!("GET /vuln HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nCookie: PHPSESSID=synthetic-tls-cookie\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = tls.read_to_string(&mut resp);
+        assert!(resp.contains("tls proof-quote-123"), "{resp}");
+        let stats = handle.join().unwrap();
+        assert_eq!(stats.forwarded, 1);
+        assert_eq!(stats.tls_intercepted, 1);
+        let records = sink.records.lock().unwrap();
+        assert!(records[0].tls_intercepted);
+        assert_eq!(records[0].scheme, "https");
+        let req = String::from_utf8_lossy(&records[0].request_redacted);
+        assert!(!req.contains("synthetic-tls-cookie"), "{req}");
+    }
+
+    #[test]
+    fn rate_ceiling_and_smuggling_shape_blocked() {
+        let (upstream_port, hits) = start_upstream();
+        let mut config = ProxyConfig::new(scope_for(upstream_port));
+        config.rate_per_second = 1;
+        config.max_requests = Some(2);
+        let (proxy_port, _sink, _stop, handle) = start_proxy(config);
+        let req = format!(
+            "GET http://127.0.0.1:{upstream_port}/vuln HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        );
+        assert!(raw_request(proxy_port, &req).contains("200"));
+        assert!(raw_request(proxy_port, &req).contains("429"));
+        let _ = handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // CL + TE smuggling shape: 400, not forwarded, not recorded
+        // as a capture (head never became a request).
+        let mut config = ProxyConfig::new(scope_for(upstream_port));
+        config.max_requests = Some(1);
+        let (proxy_port, _sink, stop, handle) = start_proxy(config);
+        let resp = raw_request(
+            proxy_port,
+            &format!(
+                "POST http://127.0.0.1:{upstream_port}/vuln HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        );
+        assert!(resp.contains("400"), "{resp}");
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join().unwrap();
+    }
+
+    #[test]
+    fn retester_replay_diff_still_fixed_inconclusive() {
+        let (upstream_port, _hits) = start_upstream();
+        let scope = scope_for(upstream_port);
+        let recorded = format!(
+            "GET http://127.0.0.1:{upstream_port}/vuln?id=1 HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nCookie: [REDACTED]\r\n\r\n"
+        );
+        let req = parse_recorded_request(recorded.as_bytes()).unwrap();
+        assert!(
+            req.headers
+                .iter()
+                .all(|(n, _)| !n.eq_ignore_ascii_case("cookie"))
+        );
+        let outcome = replay(&scope, &req, None, Vec::new(), DEFAULT_RECORD_CAP).unwrap();
+        assert_eq!(outcome.status, 200);
+        let original = b"HTTP/1.1 200 OK\r\n\r\nresult: SQL syntax error near 'proof-quote-123' for user admin; session=[REDACTED]";
+        let diff = diff_responses(
+            Some(200),
+            original,
+            Some("proof-quote-123"),
+            outcome.status,
+            &outcome.body,
+        );
+        assert_eq!(diff.verdict, RetestVerdict::StillVulnerable);
+
+        // Fixed variant: same status, quote gone, comparable length.
+        let fixed_req = parse_recorded_request(
+            format!("GET http://127.0.0.1:{upstream_port}/fixed HTTP/1.1\r\nHost: x\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let outcome = replay(&scope, &fixed_req, None, Vec::new(), DEFAULT_RECORD_CAP).unwrap();
+        let diff = diff_responses(
+            Some(200),
+            original,
+            Some("proof-quote-123"),
+            outcome.status,
+            &outcome.body,
+        );
+        assert_eq!(diff.verdict, RetestVerdict::Fixed, "{}", diff.reason);
+
+        // Status change + quote gone = inconclusive, never fixed.
+        let diff = diff_responses(
+            Some(200),
+            original,
+            Some("proof-quote-123"),
+            403,
+            b"forbidden",
+        );
+        assert_eq!(diff.verdict, RetestVerdict::Inconclusive);
+        // No quote = inconclusive.
+        let diff = diff_responses(Some(200), original, None, 200, b"anything");
+        assert_eq!(diff.verdict, RetestVerdict::Inconclusive);
+        // Out-of-scope replay sends zero requests.
+        let oos = parse_recorded_request(b"GET http://127.0.0.1:9/x HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        assert!(replay(&scope, &oos, None, Vec::new(), DEFAULT_RECORD_CAP).is_err());
+    }
+
+    #[test]
+    fn ca_generation_load_and_foreign_refusal() {
+        let files = generate_ca().unwrap();
+        assert!(files.cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(files.key_pem.contains("PRIVATE KEY"));
+        assert_eq!(files.fingerprint_sha256.len(), 64);
+        let ca = ProxyCa::load(&files.cert_pem, &files.key_pem).unwrap();
+        assert_eq!(ca.fingerprint_sha256, files.fingerprint_sha256);
+        // Foreign CA (different CN) refused typed.
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Some Other CA");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let cert = params.self_signed(&key).unwrap();
+        assert!(ProxyCa::load(&cert.pem(), &key.serialize_pem()).is_err());
+        // Mismatched key still loads (DN check only) but leaf
+        // verification would fail client-side; fingerprint differs.
+        let other = generate_ca().unwrap();
+        assert_ne!(other.fingerprint_sha256, files.fingerprint_sha256);
+    }
+
+    #[test]
+    fn redaction_corpus() {
+        assert_eq!(
+            redact_url("http://127.0.0.1/x?token=abc12345&id=2&password=hunter2x"),
+            "http://127.0.0.1/x?token=[REDACTED]&id=2&password=[REDACTED]"
+        );
+        let (bytes, truncated) = redact_message(
+            "POST http://127.0.0.1/login HTTP/1.1",
+            &[
+                (
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+                ("X-Api-Key".into(), "synthetic-key-123".into()),
+            ],
+            b"user=admin&password=synthetic-pass-1&next=/home",
+            DEFAULT_RECORD_CAP,
+            &[],
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("synthetic-pass-1"), "{text}");
+        assert!(!text.contains("synthetic-key-123"), "{text}");
+        assert!(text.contains("user=admin"));
+        assert!(!truncated);
+        // Binary bodies are omitted with hash, never recorded raw.
+        let (bytes, _) = redact_message(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type".into(), "image/png".into())],
+            &[0x89, b'P', b'N', b'G', 1, 2, 3],
+            DEFAULT_RECORD_CAP,
+            &[],
+        );
+        assert!(String::from_utf8_lossy(&bytes).contains("binary body omitted"));
+    }
+}

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "engagement-export/v1",
+  "title": "RustySec engagement export bundle (Phase 11 Wave A)",
+  "type": "object",
+  "required": ["schema_version", "exported_at", "engagement", "counts", "assets", "edges", "intents", "coverage", "exploration", "findings"],
+  "properties": {
+    "schema_version": { "const": "engagement-export/v1" },
+    "exported_at": { "type": "string" },
+    "engagement": {
+      "type": "object",
+      "required": ["schema_version", "id", "name", "scope_hash", "mode", "autonomy", "status"],
+      "properties": {
+        "schema_version": { "const": "engagement/v1" },
+        "id": { "type": "string", "pattern": "^eng_" },
+        "name": { "type": "string" },
+        "scope_hash": { "type": "string" },
+        "status": { "enum": ["active", "archived"] }
+      }
+    },
+    "counts": { "type": "object" },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["schema_version", "id", "kind", "canonical"],
+        "properties": {
+          "schema_version": { "const": "asset/v1" },
+          "kind": { "enum": ["domain", "subdomain", "host", "service", "endpoint", "parameter", "technology", "file", "package"] }
+        }
+      }
+    },
+    "edges": { "type": "array" },
+    "intents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["schema_version", "id", "kind", "risk_class", "status", "auth_state"],
+        "properties": {
+          "schema_version": { "const": "intent/v1" },
+          "status": { "enum": ["proposed", "approved", "claimed", "running", "done", "failed", "blocked", "skipped"] }
+        }
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["schema_version", "asset_id", "vuln_class", "auth_state", "state"],
+        "properties": {
+          "schema_version": { "const": "coverage/v1" },
+          "state": { "enum": ["untested", "queued", "tested-clean", "finding", "validated", "false-positive", "not-applicable"] }
+        }
+      }
+    },
+    "exploration": { "type": "array" },
+    "findings": { "type": "array" },
+    "note": { "type": "string" }
+  }
+}

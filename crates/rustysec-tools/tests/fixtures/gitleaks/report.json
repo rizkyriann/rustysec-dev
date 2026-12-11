@@ -1,0 +1,2 @@
+[{"RuleID":"generic-api-key","Description":"Generic API Key","File":"src/config.rs","StartLine":12,"Secret":"synthetic-secret-value-0000","Match":"api_key = synthetic-secret-value-0000","Fingerprint":"abc:src/config.rs:generic-api-key:12"},
+ {"RuleID":"aws-access-token","Description":"AWS","File":"deploy.env","StartLine":3,"Secret":"AKIAIOSFODNN7EXAMPLE","Match":"AKIAIOSFODNN7EXAMPLE","Fingerprint":"def:deploy.env:aws-access-token:3"}]

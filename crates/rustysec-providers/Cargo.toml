@@ -1,0 +1,20 @@
+[package]
+name = "rustysec-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "LLM provider abstraction and OpenAI-compatible adapter for RustySec"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

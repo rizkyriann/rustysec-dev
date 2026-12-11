@@ -1,0 +1,5 @@
+[
+ {"issuer_name":"C=US, O=Example CA","common_name":"www.example.com","name_value":"www.example.com\napi.example.com","not_after":"2027-01-01T00:00:00"},
+ {"issuer_name":"C=US, O=Example CA","common_name":"*.example.com","name_value":"*.example.com\nadmin.example.com\nevil.other.com","not_after":"2027-02-01T00:00:00"},
+ {"issuer_name":"C=GB, O=Other CA","common_name":"dev.example.com","name_value":"dev.example.com","not_after":"2026-12-01T00:00:00"}
+]

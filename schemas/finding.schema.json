@@ -1,0 +1,228 @@
+{
+  "$id": "https://rustysec.example/schemas/finding/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "validated",
+              "reported",
+              "resolved"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "evidence_ids": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "rejected-false-positive"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "false_positive_notes"
+        ]
+      }
+    }
+  ],
+  "description": "Structured vulnerability/observation finding (PRD §17.3, FR-SEC-4/5). No finding is reportable as confirmed without evidence_ids or explicit unverified status. additionalProperties is false by decision: new fields require a schema_version bump so report templates and exports never silently drift.",
+  "examples": [
+    {
+      "asset": "https://app.example.com/search",
+      "confidence": "high",
+      "cvss": {
+        "score": 6.1,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+      },
+      "evidence_ids": [
+        "ev_01JEXAMPLE"
+      ],
+      "id": "find_01JEXAMPLE",
+      "impact": "...",
+      "remediation": "...",
+      "reproduction": [
+        "1. ...",
+        "2. ..."
+      ],
+      "schema_version": "finding/v1",
+      "scope_attestation": "Target in allowlist; exclusion check passed",
+      "severity": "medium",
+      "status": "validated",
+      "title": "Reflected XSS in search parameter q"
+    }
+  ],
+  "properties": {
+    "asset": {
+      "description": "Exact in-scope asset as evidenced: host, URL, path, or component (with version where relevant).",
+      "type": "string"
+    },
+    "confidence": {
+      "description": "Evidence strength, not writing fluency. High requires validated, reproducible evidence.",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "type": "string"
+    },
+    "created_at": {
+      "description": "UTC creation timestamp (PRD §17.2).",
+      "format": "date-time",
+      "type": "string"
+    },
+    "cvss": {
+      "additionalProperties": false,
+      "description": "CVSS vector and base score. The score is computed deterministically from the vector by Rust code, never estimated in prose (PRD §11.4).",
+      "properties": {
+        "score": {
+          "description": "Computed base score, 0.0-10.0.",
+          "maximum": 10,
+          "minimum": 0,
+          "type": "number"
+        },
+        "vector": {
+          "description": "CVSS vector string, e.g. CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N.",
+          "pattern": "^CVSS:[0-9]+\\.[0-9]+(/[A-Z]+:[A-Z]+)+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "vector",
+        "score"
+      ],
+      "type": "object"
+    },
+    "cwe_ids": {
+      "description": "Optional CWE identifiers for classification.",
+      "items": {
+        "pattern": "^CWE-[0-9]+$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "evidence_ids": {
+      "description": "Evidence store IDs backing every material claim. May be empty only for unverified/candidate findings; validated/reported findings must cite at least one (enforced below).",
+      "items": {
+        "pattern": "^ev_[A-Za-z0-9]+$",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "false_positive_notes": {
+      "description": "For rejected-false-positive findings: the refuting evidence and reasoning. For others: checks performed to rule out false positives.",
+      "type": "string"
+    },
+    "id": {
+      "description": "Opaque unique finding ID (ULID/UUID class, PRD §17.2).",
+      "pattern": "^find_[A-Za-z0-9]+$",
+      "type": "string"
+    },
+    "impact": {
+      "description": "What an attacker gains, bounded by what was demonstrated. Theoretical escalation is labeled as such.",
+      "type": "string"
+    },
+    "references": {
+      "description": "Authoritative references (advisories, CWE, vendor docs). Cited, never invented.",
+      "items": {
+        "format": "uri",
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "remediation": {
+      "description": "Concrete root-cause fix plus a verification step. Specific guidance, not generic advice.",
+      "type": "string"
+    },
+    "reproduction": {
+      "description": "Minimal ordered steps a reviewer can repeat within scope, with expected vs observed result. No step may require out-of-scope access or destructive action.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "finding/v1",
+      "description": "Contract version (PRD §17.3).",
+      "type": "string"
+    },
+    "scope_attestation": {
+      "description": "Allowlist match and exclusion-check result for the asset. States configured-scope status only; never claims legal authorization (SEC-2).",
+      "type": "string"
+    },
+    "session_id": {
+      "description": "Session that produced the finding, when persisted.",
+      "pattern": "^sess_[A-Za-z0-9]+$",
+      "type": "string"
+    },
+    "severity": {
+      "description": "Justified by demonstrated impact, exploitability, and exposure — not by vulnerability class alone (reporting policy).",
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "severity_rationale": {
+      "description": "Why this severity, including any contextual adjustment vs the CVSS score (auth required, user interaction, scope limits).",
+      "type": "string"
+    },
+    "status": {
+      "description": "candidate = observed, not yet validated; validated = reproduced with evidence; unverified = validation attempted/incomplete, exported only with explicit marking (FR-SEC-5); rejected-false-positive = refuted by evidence, retained for honesty and benchmark scoring (PRD §24); reported/resolved = lifecycle after export.",
+      "enum": [
+        "candidate",
+        "validated",
+        "unverified",
+        "rejected-false-positive",
+        "reported",
+        "resolved"
+      ],
+      "type": "string"
+    },
+    "title": {
+      "description": "Specific, asset-bound title, e.g. 'Reflected XSS in search parameter q'. Not generic class names.",
+      "maxLength": 200,
+      "minLength": 8,
+      "type": "string"
+    },
+    "updated_at": {
+      "description": "UTC last-update timestamp.",
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "id",
+    "title",
+    "severity",
+    "asset",
+    "status",
+    "confidence",
+    "evidence_ids",
+    "reproduction",
+    "impact",
+    "remediation",
+    "scope_attestation"
+  ],
+  "title": "RustySec structured finding",
+  "type": "object"
+}

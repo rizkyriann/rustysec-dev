@@ -1,0 +1,8 @@
+{"timestamp":"2026-12-11T00:00:00Z","request":{"method":"GET","endpoint":"http://127.0.0.1:8080/index.php","headers":{"Cookie":"PHPSESSID=synthetic-session-value-0001"}},"response":{"status_code":200,"headers":{"Set-Cookie":"PHPSESSID=synthetic-session-value-0002; Path=/"},"body":"<html>secret body</html>","technologies":["Apache","PHP"]},"source":"seed","tag":"a","attribute":"href"}
+{"timestamp":"2026-12-11T00:00:01Z","request":{"method":"GET","endpoint":"http://127.0.0.1:8080/vulnerabilities/sqli/?id=1&Submit=Submit"},"response":{"status_code":200,"technologies":["Apache","PHP"]},"source":"http://127.0.0.1:8080/index.php","tag":"a","attribute":"href"}
+{"timestamp":"2026-12-11T00:00:02Z","request":{"method":"GET","endpoint":"http://127.0.0.1:8080/vulnerabilities/sqli/?id=2&Submit=Submit"},"response":{"status_code":200,"technologies":["PHP"]},"source":"http://127.0.0.1:8080/index.php","tag":"a","attribute":"href"}
+{"timestamp":"2026-12-11T00:00:03Z","request":{"method":"POST","endpoint":"http://127.0.0.1:8080/login.php"},"response":{"status_code":302,"headers":{"Location":"/index.php"}},"source":"http://127.0.0.1:8080/login.php","tag":"form","attribute":"action"}
+{"timestamp":"2026-12-11T00:00:04Z","request":{"method":"GET","endpoint":"http://127.0.0.1:8080/app.js"},"response":{"status_code":200},"source":"seed","tag":"script","attribute":"src"}
+{"timestamp":"2026-12-11T00:00:05Z","request":{"method":"GET","endpoint":"http://evil.other.com/steal?x=1"},"response":{"status_code":200},"source":"seed","tag":"a","attribute":"href"}
+{"timestamp":"2026-12-11T00:00:06Z","request":{"method":"GET","endpoint":"http://127.0.0.1:8080/api/users"},"response":{"status_code":401},"source":"seed","tag":"a","attribute":"href"}
+not json at all

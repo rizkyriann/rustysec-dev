@@ -1,0 +1,30 @@
+[package]
+name = "rustysec-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Typed tool registry, policy gate, scope, filesystem tools and shell templates for RustySec"
+
+[dependencies]
+rustysec-core = { path = "../rustysec-core" }
+# Phase 4: cache keys + estimator for filtering caps (plan §8-§9).
+# Token depends only on core, so no cycle; storage stays out of tools
+# (cache persistence is a trait implemented by the CLI, chunk 3).
+rustysec-token = { path = "../rustysec-token" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex.workspace = true
+toml.workspace = true
+quick-xml.workspace = true
+# Phase 11 Wave C: recording proxy TLS (see workspace Cargo.toml).
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-native-certs.workspace = true
+rcgen.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

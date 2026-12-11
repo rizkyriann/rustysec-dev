@@ -1,0 +1,6 @@
+{"host":"www.example.com","a":["192.0.2.10"],"aaaa":[],"cname":[],"mx":[],"txt":["v=spf1 -all"],"status_code":"NOERROR"}
+{"host":"old.example.com","a":[],"aaaa":[],"cname":["old-app.herokuapp.com"],"status_code":"NXDOMAIN"}
+{"host":"cdn.example.com","a":["192.0.2.20"],"cname":["cdn.example.net"],"status_code":"NOERROR"}
+{"host":"admin.example.com","a":["192.0.2.30"],"cname":[],"status_code":"NOERROR"}
+{"host":"evil.other.com","a":["192.0.2.40"],"cname":[],"status_code":"NOERROR"}
+{"host":"gone.example.com","a":[],"cname":[],"status_code":"NXDOMAIN"}

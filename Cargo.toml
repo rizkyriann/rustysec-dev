@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustysec-core",
+    "crates/rustysec-token",
+    "crates/rustysec-providers",
+    "crates/rustysec-storage",
+    "crates/rustysec-tools",
+    "crates/rustysec-context",
+    "crates/rustysec-agent",
+    "crates/rustysec-skills",
+    "crates/rustysec-report",
+    "crates/rustysec-tui",
+    "crates/rustysec-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["the RustySec contributors"]
+
+[workspace.dependencies]
+clap = { version = "4.6", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "gzip"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Phase 2 additions (plan §3.3): sha2 for fs_hash/evidence/scope hashing
+# (hand-rolling a hash in a security tool is worse); regex for fs_search
+# (linear-time engine, no ReDoS; std has no regex). Versions verified on
+# crates.io 2026-12-10: sha2 0.11.3, regex 1.13.2.
+sha2 = "0.11"
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode"] }
+tempfile = "3.27"
+thiserror = "2.0"
+time = { version = "0.3", default-features = false, features = ["formatting", "parsing", "macros", "std", "local-offset"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "signal", "time", "sync", "process", "io-util", "fs"] }
+toml = "1.2"
+tracing = "0.1"
+# Phase 9 TUI (plan D9-4, verified docs.rs 2026-12-10): ratatui 0.30.2
+# trimmed to crossterm backend (no all-widgets/calendar, palette, serde,
+# macros, underline-color); crossterm 0.29.0 event-stream + bracketed-paste
+# only (no windows/derive-more/serde defaults).
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "crossterm_0_29", "layout-cache"] }
+crossterm = { version = "=0.29.0", default-features = false, features = ["event-stream", "bracketed-paste"] }
+# Phase 10 Wave A (DX-4, sole new dependency): quick-xml streaming
+# reader for nmap -oX output. No serde feature; exact pin because
+# pre-1.0 API churns between minors. Verified crates.io 2026-12-11:
+# 0.42.0 current. Hand-rolling an XML parser for adversarial scanner
+# output in a security tool is worse than this small dependency.
+quick-xml = { version = "=0.42.0", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+# Phase 11 Wave C (DH-8/DH-9/DH-19): recording-proxy TLS. rustls +
+# rustls-pki-types + rustls-native-certs are already in the tree via
+# reqwest (same aws-lc-rs provider, no second crypto stack); making
+# them direct adds zero crates. rcgen is the only genuinely new
+# dependency (verified crates.io 2026-12-11: 0.14.12; trimmed to
+# ring+pem, pulling only pem/yasna/base64 new): CA/leaf certificate
+# generation for the operator CA. Hand-rolling X.509 DER + signing
+# in a security tool is worse than this small maintained crate.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-pki-types = "1.14"
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

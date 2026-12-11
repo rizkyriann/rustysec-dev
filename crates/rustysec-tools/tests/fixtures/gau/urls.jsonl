@@ -1,0 +1,7 @@
+{"url":"https://www.example.com/search?q=synthetic-query-value&lang=en","source":"wayback"}
+{"url":"https://www.example.com/search?q=other&page=2","source":"commoncrawl"}
+{"url":"https://api.example.com/v1/users?id=42","source":"wayback"}
+{"url":"https://admin.example.com/panel?token=synthetic-token-value","source":"wayback"}
+{"url":"https://evil.other.com/x?y=1","source":"otx"}
+{"url":"https://www.example.com/about","source":"wayback"}
+not json at all
